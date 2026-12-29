@@ -103,7 +103,7 @@ func TestSettingsViewWin11AndMacOS(t *testing.T) {
 	// 1. Main Settings page: calm preference list with single-row 模型 summary and ZERO raw key box.
 	tt := ui.NewTester(ctrl.View, 420, ctrl.DesiredHeight())
 	texts := tt.Texts()
-	for _, want := range []string{"辞达", "快捷键", "双击 Ctrl", "模型", "DeepSeek · deepseek-chat", "外观", "保留原剪贴板", "润色完成后还原你之前复制的内容", "开机启动", "最近记录", "关于"} {
+	for _, want := range []string{"辞达", "快捷键", "双击 Ctrl", "模型", "DeepSeek · deepseek-chat", "屏幕上下文", "读取当前窗口上文辅助润色，仅本地识别", "外观", "保留原剪贴板", "润色完成后还原你之前复制的内容", "开机启动", "最近记录", "关于"} {
 		if !hasExactText(texts, want) {
 			t.Fatalf("Win11 main settings missing %q in %v", want, texts)
 		}
@@ -1029,8 +1029,8 @@ func TestPageTransitionsNeverPanicAcrossSteadySizes(t *testing.T) {
 		platform string
 		w, h     int
 	}{
-		{"windows", 460, 500},
-		{"darwin", 440, 454},
+		{"windows", 460, 548},
+		{"darwin", 440, 508},
 	} {
 		t.Run(tc.platform, func(t *testing.T) {
 			ctrl := NewSettingsController(tc.platform, store.Settings{
@@ -1123,16 +1123,16 @@ func TestSteadyWindowResponsiveBoundsScrollAndDropdowns(t *testing.T) {
 		t.Fatalf("platform rowPadX = win:%.1f mac:%.1f, want win:16 mac:16", rowPadX(false), rowPadX(true))
 	}
 
-	// 1. Win11 default 460x500: all main cards fit with ZERO scrollbar needed.
+	// 1. Win11 default 460x548: all main cards fit with ZERO scrollbar needed.
 	winCtrl := makeCtrl("windows")
 	var pickedModel string
 	winCtrl.Callbacks.OnModelChange = func(m string) {
 		pickedModel = m
 		winCtrl.Settings.API.Model = m
 	}
-	ttWin := ui.NewTester(winCtrl.View, 460, 500)
+	ttWin := ui.NewTester(winCtrl.View, 460, 548)
 	if winCtrl.settingsScroll.MaxY != 0 {
-		t.Fatalf("Win11 460x500 default should need zero scrollbar, got MaxY=%.1f", winCtrl.settingsScroll.MaxY)
+		t.Fatalf("Win11 460x548 default should need zero scrollbar, got MaxY=%.1f", winCtrl.settingsScroll.MaxY)
 	}
 	assertVerticalOrder := func(label string, tt *ui.Tester, labels ...string) {
 		var prevY float32 = -1
@@ -1149,7 +1149,7 @@ func TestSteadyWindowResponsiveBoundsScrollAndDropdowns(t *testing.T) {
 			prevLabel = lbl
 		}
 	}
-	assertVerticalOrder("Win11 4+2+1", ttWin, "快捷键", "模型", "保留原剪贴板", "最近记录", "外观", "开机启动", "关于")
+	assertVerticalOrder("Win11 5+2+1", ttWin, "快捷键", "模型", "屏幕上下文", "保留原剪贴板", "最近记录", "外观", "开机启动", "关于")
 
 	// 2. Win11 min 420x380: scrollable, titleBar stays pinned at top, close button uncramped.
 	ttWin.SetSize(420, 380)
@@ -1213,13 +1213,13 @@ func TestSteadyWindowResponsiveBoundsScrollAndDropdowns(t *testing.T) {
 		t.Fatalf("enlarged 600w provider pills should align on one row: first=%+v last=%+v", rFirstPill, rLastPill)
 	}
 
-	// 4. macOS default 440x454 (zero scroll on main & PageModel, 3+2 pills) & min 400x360 (scrollable with pinned header).
+	// 4. macOS default 440x508 (zero scroll on main & PageModel, 3+2 pills) & min 400x360 (scrollable with pinned header).
 	macCtrl := makeCtrl("darwin")
-	ttMac := ui.NewTester(macCtrl.View, 440, 454)
+	ttMac := ui.NewTester(macCtrl.View, 440, 508)
 	if macCtrl.settingsScroll.MaxY != 0 {
-		t.Fatalf("macOS 440x454 default should need zero scrollbar, got MaxY=%.1f", macCtrl.settingsScroll.MaxY)
+		t.Fatalf("macOS 440x508 default should need zero scrollbar, got MaxY=%.1f", macCtrl.settingsScroll.MaxY)
 	}
-	assertVerticalOrder("macOS 4+3+1", ttMac, "快捷键", "模型", "保留原剪贴板", "最近记录", "外观", "开机启动", "辅助功能", "关于")
+	assertVerticalOrder("macOS 5+3+1", ttMac, "快捷键", "模型", "屏幕上下文", "保留原剪贴板", "最近记录", "外观", "开机启动", "辅助功能", "关于")
 	ttMac.SetSize(400, 360)
 	if macCtrl.settingsScroll.MaxY <= 0 {
 		t.Fatalf("macOS 400x360 min size should enable scrolling, got MaxY=%.1f", macCtrl.settingsScroll.MaxY)
@@ -1392,9 +1392,9 @@ func TestRecentsSubPageNavigationCopyAndClear(t *testing.T) {
 		}
 
 		// 1. Main page shows 暂无 when empty, clicking 最近记录 opens empty state.
-		w, h := 440, 454
+		w, h := 440, 508
 		if platform == "windows" {
-			w, h = 460, 500
+			w, h = 460, 548
 		}
 		tt := ui.NewTester(ctrl.View, w, h)
 		if !hasExactText(tt.Texts(), "暂无") {
@@ -1440,7 +1440,7 @@ func TestRecentsSubPageNavigationCopyAndClear(t *testing.T) {
 
 		ctrl.OpenRecents(true)
 		tt.SetSize(w, h)
-		wantTexts := []string{"你可以先重启一下电脑试试哈", "原文：你先重启下电脑", "复制结果", "复制原文", "清空"}
+		wantTexts := []string{"你可以先重启一下电脑试试哈", "你先重启下电脑", "微信 · 刚刚", "复制结果", "复制原文", "清空"}
 		if platform == "windows" {
 			wantTexts = append(wantTexts, "最近记录")
 		}
@@ -1452,12 +1452,12 @@ func TestRecentsSubPageNavigationCopyAndClear(t *testing.T) {
 		if platform == "darwin" && (hasExactText(tt.Texts(), "最近记录") || hasExactText(tt.Texts(), "设置")) {
 			t.Fatalf("darwin PageRecents should omit top-bar title and 设置 text, got %v", tt.Texts())
 		}
-		// Visual hierarchy: polished result sits above the recessed original quote, which sits above footer actions.
+		// Visual hierarchy: original draft sits in the upper strip above the polished hero result.
+		rOrig, okOrig := tt.Find("你先重启下电脑")
 		rPolished, okPol := tt.Find("你可以先重启一下电脑试试哈")
-		rOrig, okOrig := tt.Find("原文：你先重启下电脑")
 		rCopy, okCopy := tt.Find("复制结果")
-		if !okPol || !okOrig || !okCopy || !(rPolished.Y < rOrig.Y && rOrig.Y < rCopy.Y) {
-			t.Fatalf("%s: expected vertical order polished < quote < footer: pol=%+v orig=%+v copy=%+v", platform, rPolished, rOrig, rCopy)
+		if !okPol || !okOrig || !okCopy || !(rOrig.Y < rPolished.Y) {
+			t.Fatalf("%s: expected vertical order orig < polished: orig=%+v pol=%+v copy=%+v", platform, rOrig, rPolished, rCopy)
 		}
 
 		// 3. Copy polished text button fires callback and switches label to 已复制.
@@ -1498,5 +1498,50 @@ func TestRecentsSubPageNavigationCopyAndClear(t *testing.T) {
 		if hidden != 1 {
 			t.Fatalf("%s: Escape from direct PageRecents should hide window, hidden=%d", platform, hidden)
 		}
+	}
+}
+
+func TestScreenContextToggleAndMacPermissionPrompt(t *testing.T) {
+	// Windows: toggle fires OnScreenContextChange and never shows macOS permission button.
+	winCtrl := NewSettingsController("windows", store.Settings{
+		Shortcut:      "double:ctrl",
+		ScreenContext: true,
+		API:           store.APIConfig{ProviderID: providers.ProviderDeepSeek, Model: "deepseek-chat"},
+	})
+	var toggledTo *bool
+	winCtrl.Callbacks.OnScreenContextChange = func(v bool) {
+		val := v
+		toggledTo = &val
+		winCtrl.Settings.ScreenContext = v
+	}
+	ttWin := ui.NewTester(winCtrl.View, 460, 548)
+	if _, ok := ttWin.Find("录屏授权"); ok {
+		t.Fatal("Windows should not show macOS screen recording permission button")
+	}
+	swWin, ok := ttWin.AccessByRole(ui.RoleSwitch, "屏幕上下文")
+	if !ok {
+		t.Fatal("missing 屏幕上下文 switch on Windows")
+	}
+	ttWin.ClickAt(swWin.Bounds.X+swWin.Bounds.W/2, swWin.Bounds.Y+swWin.Bounds.H/2)
+	if toggledTo == nil || *toggledTo {
+		t.Fatalf("expected Windows ScreenContext switch toggled to false, got %v", toggledTo)
+	}
+
+	// macOS: when enabled and not granted, shows 去授权 button that invokes OnOpenScreenCapture.
+	macCtrl := NewSettingsController("darwin", store.Settings{
+		Shortcut:      "double:alt",
+		ScreenContext: true,
+		API:           store.APIConfig{ProviderID: providers.ProviderDeepSeek, Model: "deepseek-chat"},
+	})
+	macCtrl.AccessibilityGranted = true
+	macCtrl.ScreenCaptureGranted = false
+	opened := 0
+	macCtrl.Callbacks.OnOpenScreenCapture = func() { opened++ }
+	ttMac := ui.NewTester(macCtrl.View, 440, 508)
+	if err := ttMac.Click("录屏授权"); err != nil {
+		t.Fatalf("expected macOS 录屏授权 button when ungranted: %v", err)
+	}
+	if opened != 1 {
+		t.Fatalf("expected OnOpenScreenCapture called once, got %d", opened)
 	}
 }

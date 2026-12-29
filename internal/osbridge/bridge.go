@@ -1,6 +1,7 @@
 package osbridge
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -65,9 +66,12 @@ type Bridge interface {
 	Dispose()
 	IsAccessibilityGranted() bool
 	OpenAccessibilitySettings()
+	IsScreenCaptureGranted() bool
+	OpenScreenCaptureSettings()
 	OpenPath(path string) error
 	SetDoubleTapWatcher(key doubletap.Key, onTrigger func()) error
 	SmartCapture() CaptureResult
+	CaptureWindowContext(ctx context.Context, target *TargetWindow, draft string) string
 	IsTargetStillForeground(target *TargetWindow) bool
 	ReplaceInTarget(target *TargetWindow, text string, opts ReplaceOptions) bool
 }

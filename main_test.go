@@ -14,12 +14,12 @@ import (
 
 func TestSettingsWindowDimensions(t *testing.T) {
 	w, h, mw, mh := settingsWindowDimensions("windows")
-	if w != 460 || h != 500 || mw != 420 || mh != 380 {
-		t.Fatalf("windows dims = (%d,%d) min (%d,%d), want (460,500) min (420,380)", w, h, mw, mh)
+	if w != 460 || h != 548 || mw != 420 || mh != 380 {
+		t.Fatalf("windows dims = (%d,%d) min (%d,%d), want (460,548) min (420,380)", w, h, mw, mh)
 	}
 	w, h, mw, mh = settingsWindowDimensions("darwin")
-	if w != 440 || h != 454 || mw != 400 || mh != 360 {
-		t.Fatalf("darwin dims = (%d,%d) min (%d,%d), want (440,454) min (400,360)", w, h, mw, mh)
+	if w != 440 || h != 508 || mw != 400 || mh != 360 {
+		t.Fatalf("darwin dims = (%d,%d) min (%d,%d), want (440,508) min (400,360)", w, h, mw, mh)
 	}
 }
 

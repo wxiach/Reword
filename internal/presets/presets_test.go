@@ -70,3 +70,25 @@ func TestBuildMessagesAndSanitize(t *testing.T) {
 		t.Fatalf("should preserve quotes when original had quotes: %q", got)
 	}
 }
+
+func TestBuildPolishMessagesWithContext(t *testing.T) {
+	// Empty / whitespace context produces identical output to BuildPolishMessages.
+	plain := BuildPolishMessages("xinghan那边刚调好", "WeChat")
+	emptyCtx := BuildPolishMessagesWithContext("xinghan那边刚调好", "WeChat", "   \n  ")
+	if plain[0].Content != emptyCtx[0].Content || plain[1].Content != emptyCtx[1].Content {
+		t.Fatalf("whitespace context should not change messages:\nplain=%+v\nempty=%+v", plain, emptyCtx)
+	}
+
+	// Non-empty context injects read-only context rules and <context> wrapper.
+	withCtx := BuildPolishMessagesWithContext("xinghan那边刚调好", "WeChat", "[对方] 星瀚打印模板啥时候更新？")
+	if !strings.Contains(withCtx[0].Content, "<context>") || !strings.Contains(withCtx[0].Content, "屏幕上下文参考") {
+		t.Fatalf("expected context rules in system prompt: %q", withCtx[0].Content)
+	}
+	if !strings.Contains(withCtx[0].Content, "即时聊天") {
+		t.Fatalf("expected chat scene hint preserved alongside context rules: %q", withCtx[0].Content)
+	}
+	if !strings.Contains(withCtx[1].Content, "<context>\n[对方] 星瀚打印模板啥时候更新？\n</context>") ||
+		!strings.Contains(withCtx[1].Content, "<text>\nxinghan那边刚调好\n</text>") {
+		t.Fatalf("unexpected user prompt with context: %q", withCtx[1].Content)
+	}
+}

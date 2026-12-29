@@ -34,12 +34,12 @@ const (
 	autoSelectAllMaxLines = 40
 
 	settingsWinDefaultWidth  = 460
-	settingsWinDefaultHeight = 500
+	settingsWinDefaultHeight = 548
 	settingsWinMinWidth      = 420
 	settingsWinMinHeight     = 380
 
 	settingsMacDefaultWidth  = 440
-	settingsMacDefaultHeight = 454
+	settingsMacDefaultHeight = 508
 	settingsMacMinWidth      = 400
 	settingsMacMinHeight     = 360
 
@@ -735,6 +735,7 @@ func (a *honeApp) createSettingsWindow() {
 	ctrl.Recents = a.st.GetRecents()
 	if a.bridge != nil {
 		ctrl.AccessibilityGranted = a.bridge.IsAccessibilityGranted()
+		ctrl.ScreenCaptureGranted = a.bridge.IsScreenCaptureGranted()
 	} else {
 		ctrl.AccessibilityGranted = true
 	}
@@ -869,12 +870,25 @@ func (a *honeApp) createSettingsWindow() {
 			ctrl.Settings = updated
 			a.settingsWin.Invalidate()
 		},
+		OnScreenContextChange: func(v bool) {
+			updated, _ := a.st.UpdateSettings(store.SettingsPatch{ScreenContext: &v})
+			ctrl.Settings = updated
+			if a.bridge != nil {
+				ctrl.ScreenCaptureGranted = a.bridge.IsScreenCaptureGranted()
+			}
+			a.settingsWin.Invalidate()
+		},
 		OnLaunchAtLogin: func(v bool) {
 			a.setLaunchAtLogin(v)
 		},
 		OnOpenAccessibility: func() {
 			if a.bridge != nil {
 				a.bridge.OpenAccessibilitySettings()
+			}
+		},
+		OnOpenScreenCapture: func() {
+			if a.bridge != nil {
+				a.bridge.OpenScreenCaptureSettings()
 			}
 		},
 		OnCopyRecent: func(key string, text string) {
@@ -1006,6 +1020,11 @@ func (a *honeApp) refreshSystemStatusInSettings() {
 			if granted && !a.settingsCtrl.ShortcutStatus.Registered {
 				a.applyShortcut(a.st.GetSettings().Shortcut)
 			}
+		}
+		screenGranted := a.bridge.IsScreenCaptureGranted()
+		if screenGranted != a.settingsCtrl.ScreenCaptureGranted {
+			a.settingsCtrl.ScreenCaptureGranted = screenGranted
+			changed = true
 		}
 	}
 	if a.syncLaunchAtLoginFromOS() {
@@ -1814,7 +1833,16 @@ func (a *honeApp) runPolishForCaptured(flowID uint64, capData lastFailedCapture)
 	if targetApp == "" {
 		targetApp = capData.target.WindowTitle
 	}
-	res, err := a.llmSvc.PolishText(capData.trimmed, targetApp)
+	screenCtx := ""
+	if cfg.ScreenContext && a.bridge != nil {
+		ocrCtx, ocrCancel := context.WithTimeout(context.Background(), time.Duration(osbridge.DefaultContextTimeout)*time.Millisecond)
+		screenCtx = a.bridge.CaptureWindowContext(ocrCtx, capData.target, capData.trimmed)
+		ocrCancel()
+		if !a.isFlowCurrent(flowID) {
+			return
+		}
+	}
+	res, err := a.llmSvc.PolishTextWithContext(capData.trimmed, targetApp, screenCtx)
 	if !a.isFlowCurrent(flowID) {
 		return
 	}

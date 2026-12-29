@@ -210,6 +210,10 @@ func isThinkingRejection(statusCode int, detail string) bool {
 }
 
 func (s *Service) PolishText(text string, targetApp string) (PolishResult, error) {
+	return s.PolishTextWithContext(text, targetApp, "")
+}
+
+func (s *Service) PolishTextWithContext(text string, targetApp string, screenContext string) (PolishResult, error) {
 	cfg := s.store.GetSettings()
 	spec := providers.Get(cfg.API.ProviderID)
 	baseURL := s.resolveBaseURL(spec.ID)
@@ -253,7 +257,7 @@ func (s *Service) PolishText(text string, targetApp string) (PolishResult, error
 		endpoint = baseURL
 	}
 
-	messages := presets.BuildPolishMessages(text, targetApp)
+	messages := presets.BuildPolishMessagesWithContext(text, targetApp, screenContext)
 	sendPolishRequest := func(disableThinking bool) (*http.Response, error) {
 		payload := map[string]any{
 			"model":       model,

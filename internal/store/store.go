@@ -39,6 +39,7 @@ type Settings struct {
 	Shortcut                   string          `json:"shortcut"`
 	Theme                      ThemePreference `json:"theme"`
 	RestoreClipboardAfterPaste bool            `json:"restoreClipboardAfterPaste"`
+	ScreenContext              bool            `json:"screenContext"`
 	LaunchAtLogin              bool            `json:"launchAtLogin"`
 	OnboardingDismissed        bool            `json:"onboardingDismissed"`
 	API                        APIConfig       `json:"api"`
@@ -179,6 +180,7 @@ type persistedSettings struct {
 	Shortcut                   *string              `json:"shortcut,omitempty"`
 	Theme                      ThemePreference      `json:"theme"`
 	RestoreClipboardAfterPaste *bool                `json:"restoreClipboardAfterPaste,omitempty"`
+	ScreenContext              *bool                `json:"screenContext,omitempty"`
 	LaunchAtLogin              bool                 `json:"launchAtLogin"`
 	OnboardingDismissed        bool                 `json:"onboardingDismissed"`
 	ProviderID                 providers.ProviderID `json:"providerId"`
@@ -257,11 +259,13 @@ func backupCorruptFile(path string) {
 
 func (s *Store) load() {
 	trueVal := true
+	screenCtxDef := true
 	defShortcut := shortcut.DefaultForPlatform(s.platform)
 	s.settings = persistedSettings{
 		Shortcut:                   &defShortcut,
 		Theme:                      ThemeSystem,
 		RestoreClipboardAfterPaste: &trueVal,
+		ScreenContext:              &screenCtxDef,
 		ProviderID:                 providers.DefaultProviderID,
 		Model:                      "",
 		ModelByProvider:            make(map[string]string),
@@ -296,6 +300,10 @@ func (s *Store) load() {
 			if parsed.RestoreClipboardAfterPaste != nil {
 				v := *parsed.RestoreClipboardAfterPaste
 				s.settings.RestoreClipboardAfterPaste = &v
+			}
+			if parsed.ScreenContext != nil {
+				v := *parsed.ScreenContext
+				s.settings.ScreenContext = &v
 			}
 			s.settings.LaunchAtLogin = parsed.LaunchAtLogin
 			s.settings.OnboardingDismissed = parsed.OnboardingDismissed
@@ -462,6 +470,10 @@ func (s *Store) snapshotLocked() Settings {
 	if s.settings.RestoreClipboardAfterPaste != nil {
 		restore = *s.settings.RestoreClipboardAfterPaste
 	}
+	screenCtx := true
+	if s.settings.ScreenContext != nil {
+		screenCtx = *s.settings.ScreenContext
+	}
 	sc := ""
 	if s.settings.Shortcut != nil {
 		sc = *s.settings.Shortcut
@@ -470,6 +482,7 @@ func (s *Store) snapshotLocked() Settings {
 		Shortcut:                   sc,
 		Theme:                      s.settings.Theme,
 		RestoreClipboardAfterPaste: restore,
+		ScreenContext:              screenCtx,
 		LaunchAtLogin:              s.settings.LaunchAtLogin,
 		OnboardingDismissed:        s.settings.OnboardingDismissed,
 		API: APIConfig{
@@ -516,6 +529,7 @@ type SettingsPatch struct {
 	Shortcut                   *string
 	Theme                      *ThemePreference
 	RestoreClipboardAfterPaste *bool
+	ScreenContext              *bool
 	LaunchAtLogin              *bool
 	OnboardingDismissed        *bool
 }
@@ -536,6 +550,10 @@ func (s *Store) UpdateSettings(patch SettingsPatch) (Settings, error) {
 	if patch.RestoreClipboardAfterPaste != nil {
 		v := *patch.RestoreClipboardAfterPaste
 		s.settings.RestoreClipboardAfterPaste = &v
+	}
+	if patch.ScreenContext != nil {
+		v := *patch.ScreenContext
+		s.settings.ScreenContext = &v
 	}
 	if patch.LaunchAtLogin != nil {
 		s.settings.LaunchAtLogin = *patch.LaunchAtLogin

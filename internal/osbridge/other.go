@@ -3,6 +3,7 @@
 package osbridge
 
 import (
+	"context"
 	"errors"
 
 	"hone/internal/doubletap"
@@ -15,10 +16,15 @@ func (*noopBridge) Warmup()                                         {}
 func (*noopBridge) Dispose()                                        {}
 func (*noopBridge) IsAccessibilityGranted() bool                    { return true }
 func (*noopBridge) OpenAccessibilitySettings()                      {}
+func (*noopBridge) IsScreenCaptureGranted() bool                    { return true }
+func (*noopBridge) OpenScreenCaptureSettings()                      {}
 func (*noopBridge) OpenPath(string) error                           { return errors.ErrUnsupported }
 func (*noopBridge) SetDoubleTapWatcher(doubletap.Key, func()) error { return nil }
 func (*noopBridge) SmartCapture() CaptureResult                     { return CaptureResult{Reason: ReasonBridgeError} }
-func (*noopBridge) IsTargetStillForeground(*TargetWindow) bool      { return false }
+func (*noopBridge) CaptureWindowContext(context.Context, *TargetWindow, string) string {
+	return ""
+}
+func (*noopBridge) IsTargetStillForeground(*TargetWindow) bool { return false }
 func (*noopBridge) ReplaceInTarget(*TargetWindow, string, ReplaceOptions) bool {
 	return false
 }

@@ -483,3 +483,29 @@ func TestFileSecretStorePersistenceAndRecovery(t *testing.T) {
 	}
 }
 
+func TestScreenContextSettingDefaultAndPersistence(t *testing.T) {
+	dir := t.TempDir()
+	st, err := New(dir, "windows", NewMemorySecretStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.GetSettings().ScreenContext {
+		t.Fatal("expected ScreenContext to default to true")
+	}
+	off := false
+	updated, err := st.UpdateSettings(SettingsPatch{ScreenContext: &off})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.ScreenContext {
+		t.Fatal("expected ScreenContext=false after update")
+	}
+	reloaded, err := New(dir, "windows", NewMemorySecretStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.GetSettings().ScreenContext {
+		t.Fatal("expected ScreenContext=false persisted across reload")
+	}
+}
+

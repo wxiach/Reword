@@ -49,9 +49,11 @@ type SettingsCallbacks struct {
 	OnUndoClearAPIKey   func()
 	OnRevealAPIKey      func(providerID providers.ProviderID) string
 	OnThemeChange       func(theme store.ThemePreference)
-	OnRestoreClipChange func(v bool)
-	OnLaunchAtLogin     func(v bool)
-	OnOpenAccessibility func()
+	OnRestoreClipChange   func(v bool)
+	OnScreenContextChange func(v bool)
+	OnLaunchAtLogin       func(v bool)
+	OnOpenAccessibility   func()
+	OnOpenScreenCapture   func()
 	OnCopyRecent        func(key string, text string)
 	OnClearRecents      func()
 	OnHideWindow        func()
@@ -62,6 +64,7 @@ type SettingsController struct {
 	Platform             string // "windows" or "darwin"
 	Dark                 bool
 	AccessibilityGranted bool
+	ScreenCaptureGranted bool
 	Page                 SettingsPage
 	Version              string
 	Settings             store.Settings
@@ -110,9 +113,10 @@ type SettingsController struct {
 
 func NewSettingsController(platform string, initial store.Settings) *SettingsController {
 	return &SettingsController{
-		Platform:     platform,
-		Version:      "1.0.0",
-		Settings:     initial,
+		Platform:             platform,
+		ScreenCaptureGranted: platform != "darwin",
+		Version:              "1.0.0",
+		Settings:             initial,
 		RemoteModels: make(map[providers.ProviderID][]string),
 		ShortcutStatus: ShortcutStatus{
 			Accelerator: initial.Shortcut,
@@ -327,26 +331,23 @@ func (s *SettingsController) DesiredHeight() int {
 	}
 
 	if !isMac {
-		// WinUI 3 Settings: independent SettingsCards stacked with 4px SettingsCardSpacing
-		// and 10px section breaks across 3 semantic groups (4 + 2 + 1):
-		// Group 1 (Polish): 快捷键 / 模型 / 保留原剪贴板(2-line) / 最近记录
-		// Group 2 (General): 外观 / 开机启动
-		// Group 3 (About): 关于
+		// WinUI 3 Settings: 3 grouped 4px-radius SettingsCards with full-width hairline
+		// dividers and 14px section breaks (5 + 2 + 1):
+		// Card 1 (Polish): 快捷键 / 模型 / 屏幕上下文(2-line) / 保留原剪贴板(2-line) / 最近记录
+		// Card 2 (General): 外观 / 开机启动
+		// Card 3 (About): 关于
 		padV := 24 // 8 top + 16 bottom
-		singleCardH := rowH + 2
-		shortcutCardH := singleCardH + shortcutExtraH
-		clipboardCardH := rowH + 6 // 2-line label + border
-		group1H := shortcutCardH + singleCardH + clipboardCardH + singleCardH + 3*4
-		group2H := 2*singleCardH + 4
-		group3H := singleCardH
-		return hdrH + padV + group1H + 10 + group2H + 10 + group3H
+		card1H := 3*rowH + 2*(rowH+4) + 4 + 2 + shortcutExtraH
+		card2H := 2*rowH + 1 + 2
+		card3H := rowH + 2
+		return hdrH + padV + card1H + 14 + card2H + 14 + card3H
 	}
 
 	gap := 14
 	padV := 26 // 8 top + 18 bottom
-	// macOS Form(.grouped) — 3 semantic cards (4 + 3 + 1):
-	// Card 1 (Polish): 快捷键 / 模型 / 保留原剪贴板(2-line) / 最近记录
-	card1H := 3*rowH + (rowH + 10) + 3 + 2 + shortcutExtraH
+	// macOS Form(.grouped) — 3 semantic cards (5 + 3 + 1):
+	// Card 1 (Polish): 快捷键 / 模型 / 屏幕上下文(2-line) / 保留原剪贴板(2-line) / 最近记录
+	card1H := 3*rowH + 2*(rowH+10) + 4 + 2 + shortcutExtraH
 	// Card 2 (General): 外观 / 开机启动 / 辅助功能
 	card2H := 3*rowH + 2 + 2
 	// Card 3 (About): 关于
@@ -432,7 +433,7 @@ func (s *SettingsController) View(c *ui.Context) {
 		padTop := float32(8)
 		padX := float32(20)
 		padBottom := float32(16)
-		cardGap := float32(10)
+		cardGap := float32(14)
 		if isMac {
 			padTop = 8
 			padX = 18
@@ -720,10 +721,79 @@ func formatRecentTime(tsMillis int64) string {
 	}
 	t := time.UnixMilli(tsMillis).Local()
 	now := time.Now().Local()
+	diff := now.Sub(t)
+	if diff >= 0 && diff < time.Minute {
+		return "刚刚"
+	}
+	if diff >= time.Minute && diff < time.Hour {
+		return fmt.Sprintf("%d 分钟前", int(diff/time.Minute))
+	}
 	if t.Year() == now.Year() && t.YearDay() == now.YearDay() {
 		return t.Format("15:04")
 	}
+	yesterday := now.AddDate(0, 0, -1)
+	if t.Year() == yesterday.Year() && t.YearDay() == yesterday.YearDay() {
+		return "昨天 " + t.Format("15:04")
+	}
 	return t.Format("01-02 15:04")
+}
+
+func formatRecentAppName(raw string) string {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		return ""
+	}
+	lower := strings.ToLower(strings.TrimSuffix(name, ".exe"))
+	switch lower {
+	case "wechat", "weixin":
+		return "微信"
+	case "wxwork", "wecom":
+		return "企业微信"
+	case "feishu", "lark":
+		return "飞书"
+	case "dingtalk":
+		return "钉钉"
+	case "qq":
+		return "QQ"
+	case "msedge", "edge", "microsoft edge":
+		return "Edge"
+	case "chrome", "google chrome":
+		return "Chrome"
+	case "firefox":
+		return "Firefox"
+	case "safari":
+		return "Safari"
+	case "outlook", "olk":
+		return "Outlook"
+	case "foxmail":
+		return "Foxmail"
+	case "wps", "et", "wpp":
+		return "WPS"
+	case "winword":
+		return "Word"
+	case "excel":
+		return "Excel"
+	case "notepad":
+		return "记事本"
+	case "code":
+		return "VS Code"
+	case "slack":
+		return "Slack"
+	case "teams", "ms-teams":
+		return "Teams"
+	case "telegram":
+		return "Telegram"
+	case "discord":
+		return "Discord"
+	case "notes":
+		return "备忘录"
+	case "mail":
+		return "邮件"
+	case "messages":
+		return "信息"
+	default:
+		return strings.TrimSuffix(name, ".exe")
+	}
 }
 
 func (s *SettingsController) recentsHeader(c *ui.Context, pal Palette) {
@@ -824,11 +894,11 @@ func (s *SettingsController) recentsPage(c *ui.Context, pal Palette) {
 
 	padTop := float32(8)
 	padX := float32(20)
-	padBottom := float32(18)
-	cardGap := float32(10)
+	padBottom := float32(16)
+	cardGap := float32(8)
 	if pal.IsMac {
 		padX = 18
-		cardGap = 12
+		cardGap = 10
 	}
 
 	ui.Scroll(c.Key("recents-scroll")).
@@ -851,49 +921,51 @@ func (s *SettingsController) recentsPage(c *ui.Context, pal Palette) {
 }
 
 func (s *SettingsController) recentCard(c *ui.Context, pal Palette, recID string, rec store.RecentRecord) {
-	padX := float32(15)
-	padTop := float32(13)
-	padBot := float32(9)
-	polishedSize := float32(14)
+	padX := float32(14)
+	polishedSize := float32(13.5)
 	origSize := float32(12)
 	btnRad := float32(4)
-	quoteRad := float32(5)
 	if pal.IsMac {
-		padX = 14
-		padTop = 12
-		padBot = 9
-		polishedSize = 13.5
+		polishedSize = 13
 		origSize = 11.5
 		btnRad = 5
-		quoteRad = 6
 	}
 
-	var quoteBg, quoteBar ui.Color
+	// Whisper-light top strip tint stays visibly brighter than the outer window shell
+	// (#f3f3f3 / #202020) so it never visually merges with the window background.
+	var topBandBg ui.Color
 	if pal.Dark {
-		quoteBg = ui.RGBA(255, 255, 255, 0.042)
-		quoteBar = ui.RGBA(255, 255, 255, 0.22)
+		topBandBg = ui.RGBA(255, 255, 255, 0.025)
 	} else {
-		quoteBg = ui.RGBA(0, 0, 0, 0.042)
-		quoteBar = ui.RGBA(0, 0, 0, 0.18)
+		topBandBg = ui.RGBA(0, 0, 0, 0.015)
 	}
-	metaInk := pal.InkMuted.Alpha(0.78)
+	metaInk := pal.InkMuted.Alpha(0.75)
 
 	metaParts := make([]string, 0, 2)
+	if app := formatRecentAppName(rec.TargetApp); app != "" {
+		metaParts = append(metaParts, app)
+	}
 	if ts := formatRecentTime(rec.Timestamp); ts != "" {
 		metaParts = append(metaParts, ts)
 	}
-	if app := strings.TrimSpace(rec.TargetApp); app != "" {
-		metaParts = append(metaParts, app)
-	}
 	metaText := strings.Join(metaParts, " · ")
+
+	card := cardBox(c.Key("rc-card-"+recID), pal).FillWidth().Clip()
+	cardHovered := card.Hovered()
 
 	renderGhostCopyBtn := func(keySuffix string, label string, copyText string, primary bool) {
 		copyKey := recID + ":" + keySuffix
 		copied := s.CopiedRecentKey == copyKey
 		text := label
-		ink := pal.InkMuted
+		ink := pal.InkMuted.Alpha(0.68)
 		if primary {
-			ink = pal.InkSecondary
+			ink = pal.InkMuted.Alpha(0.90)
+		}
+		if cardHovered {
+			ink = pal.InkMuted
+			if primary {
+				ink = pal.InkSecondary
+			}
 		}
 		bg := ui.Transparent
 		if copied {
@@ -920,23 +992,27 @@ func (s *SettingsController) recentCard(c *ui.Context, pal Palette, recID string
 		}
 	}
 
-	cardBox(c, pal).FillWidth().Padding(padTop, padX, padBot, padX).Gap(9).Children(func() {
-		// Primary hero: polished text at full contrast and generous line height.
-		ui.Text(c, rec.PolishedText).FontSize(polishedSize).FontWeight(400).LineHeight(1.45).TextColor(pal.InkPrimary).FillWidth()
-
-		// Secondary recessed WeChat-style quote block for the original draft.
-		if orig := strings.TrimSpace(rec.OriginalText); orig != "" {
-			ui.Row(c).FillWidth().Radius(quoteRad).Background(quoteBg).Clip().AlignItems(ui.Stretch).Children(func() {
-				ui.Box(c).Width(2.5).Background(quoteBar).Shrink(0)
-				ui.Box(c).Grow(1).MinWidth(0).Padding(6, 10, 6, 9).Children(func() {
-					ui.Text(c, "原文："+orig).FontSize(origSize).FontWeight(400).LineHeight(1.4).TextColor(pal.InkMuted).FillWidth()
-				})
+	orig := strings.TrimSpace(rec.OriginalText)
+	card.Children(func() {
+		// Upper whisper-tinted strip: original draft on left + friendly source/time on right.
+		if orig != "" || metaText != "" {
+			ui.Row(c).FillWidth().Padding(8, padX, 8, padX).Gap(10).AlignItems(ui.Start).Justify(ui.SpaceBetween).
+				Background(topBandBg).Children(func() {
+				if orig != "" {
+					ui.Text(c, orig).FontSize(origSize).FontWeight(400).LineHeight(1.4).TextColor(pal.InkMuted).Grow(1).MinWidth(0)
+				} else {
+					ui.Box(c).Grow(1)
+				}
+				if metaText != "" {
+					ui.Text(c, metaText).FontSize(11).FontWeight(400).TextColor(metaInk).SingleLine().Shrink(0)
+				}
 			})
+			ui.Box(c).Height(1).FillWidth().Background(pal.Divider)
 		}
 
-		// Quiet footer: faded timestamp/source on left, borderless ghost copy actions on right.
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
-			ui.Text(c, metaText).FontSize(10.5).FontWeight(400).TextColor(metaInk).SingleLine().Grow(1).MinWidth(0)
+		// Lower pure card surface: polished hero text on left + quiet copy actions on right.
+		ui.Row(c).FillWidth().Padding(10, padX, 10, padX).Gap(10).AlignItems(ui.End).Justify(ui.SpaceBetween).Children(func() {
+			ui.Text(c, rec.PolishedText).FontSize(polishedSize).FontWeight(400).LineHeight(1.48).TextColor(pal.InkPrimary).Grow(1).MinWidth(0)
 			ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
 				renderGhostCopyBtn("original", "复制原文", rec.OriginalText, false)
 				renderGhostCopyBtn("polished", "复制结果", rec.PolishedText, true)
@@ -987,28 +1063,12 @@ func applyWin11ControlBorder(el ui.Element, pal Palette, focused bool, hasErr bo
 // ==================== Card 1: 快捷键 ====================
 
 func (s *SettingsController) cardPolish(c *ui.Context, pal Palette) {
-	if !pal.IsMac {
-		ui.Column(c).FillWidth().Gap(4).Children(func() {
-			cardBox(c, pal).Children(func() {
-				s.shortcutRowContent(c, pal)
-			})
-			cardBox(c, pal).Children(func() {
-				s.modelNavRow(c, pal, true)
-			})
-			cardBox(c, pal).Children(func() {
-				s.clipboardRow(c, pal)
-			})
-			cardBox(c, pal).Children(func() {
-				s.recentsNavRow(c, pal, true)
-			})
-		})
-		return
-	}
-
 	cardBox(c, pal).Children(func() {
 		s.shortcutRowContent(c, pal)
 		rowDivider(c, pal)
 		s.modelNavRow(c, pal, false)
+		rowDivider(c, pal)
+		s.screenContextRow(c, pal)
 		rowDivider(c, pal)
 		s.clipboardRow(c, pal)
 		rowDivider(c, pal)
@@ -1316,6 +1376,43 @@ func (s *SettingsController) modelNavRow(c *ui.Context, pal Palette, standalone 
 	if navRow.Clicked() {
 		s.OpenModel(false)
 	}
+}
+
+func (s *SettingsController) screenContextRow(c *ui.Context, pal Palette) {
+	extraH := 4
+	padV := float32(8)
+	if pal.IsMac {
+		extraH = 10
+		padV = 7
+	}
+	ui.Row(c).
+		MinHeight(float32(settingsRowHeight(pal.IsMac)+extraH)).
+		Padding(padV, rowPadX(pal.IsMac)).
+		Gap(12).
+		AlignItems(ui.Center).
+		Justify(ui.SpaceBetween).
+		Children(func() {
+			rowLabelWithSub(c, "屏幕上下文", "读取当前窗口上文辅助润色，仅本地识别", pal)
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+				if pal.IsMac && s.Settings.ScreenContext && !s.ScreenCaptureGranted {
+					btn := ui.ButtonBase(c.Key("mac-screen-cap")).
+						Height(24).Radius(12).Padding(0, 9).Center().
+						Background(pal.StatusWarnBg).Cursor(ui.CursorPointer).Label("录屏授权")
+					btn.Children(func() {
+						ui.Text(c, "去授权").FontSize(11.5).FontWeight(500).TextColor(pal.StatusWarn).SingleLine()
+					})
+					if btn.Clicked() && s.Callbacks.OnOpenScreenCapture != nil {
+						s.Callbacks.OnOpenScreenCapture()
+					}
+				}
+				val := s.Settings.ScreenContext
+				if platformSwitch(c, "sw-screen-context", &val, "屏幕上下文", pal) {
+					if s.Callbacks.OnScreenContextChange != nil {
+						s.Callbacks.OnScreenContextChange(val)
+					}
+				}
+			})
+		})
 }
 
 func (s *SettingsController) clipboardRow(c *ui.Context, pal Palette) {
@@ -1987,32 +2084,6 @@ func (s *SettingsController) toggleEye() {
 // ==================== Card 2: 通用（外观 / 开机启动 / macOS 辅助功能） ====================
 
 func (s *SettingsController) cardGeneral(c *ui.Context, pal Palette) {
-	if !pal.IsMac {
-		// WinUI 3 Settings: each preference is its own independent 4px-radius SettingsCard
-		// stacked with 4px SettingsCardSpacing.
-		ui.Column(c).FillWidth().Gap(4).Children(func() {
-			cardBox(c, pal).Children(func() {
-				settingsRow(c, pal).Children(func() {
-					rowLabel(c, "外观", pal)
-					s.themeSegmented(c, pal)
-				})
-			})
-
-			cardBox(c, pal).Children(func() {
-				settingsRow(c, pal).Children(func() {
-					rowLabel(c, "开机启动", pal)
-					val := s.Settings.LaunchAtLogin
-					if platformSwitch(c, "sw-login", &val, "开机启动", pal) {
-						if s.Callbacks.OnLaunchAtLogin != nil {
-							s.Callbacks.OnLaunchAtLogin(val)
-						}
-					}
-				})
-			})
-		})
-		return
-	}
-
 	cardBox(c, pal).Children(func() {
 		// Row 1: 外观 (3 icons only: Monitor / Sun / Moon)
 		settingsRow(c, pal).Children(func() {
@@ -2033,28 +2104,30 @@ func (s *SettingsController) cardGeneral(c *ui.Context, pal Palette) {
 			}
 		})
 
-		// Row 3: macOS only — 辅助功能
-		rowDivider(c, pal)
-		settingsRow(c, pal).Children(func() {
-			rowLabel(c, "辅助功能", pal)
-			if s.AccessibilityGranted {
-				ui.Row(c).Height(25).Radius(12.5).Padding(0, 10).Gap(5).AlignItems(ui.Center).
-					Background(pal.StatusOkBg).Children(func() {
-					ui.Icon(c, icons.CheckCirc).Size(12.5, 12.5).TextColor(pal.StatusOk)
-					ui.Text(c, "已授权").FontSize(12).FontWeight(500).TextColor(pal.StatusOk).SingleLine()
-				})
-			} else {
-				btn := ui.ButtonBase(c.Key("mac-a11y")).
-					Height(25).Radius(12.5).Padding(0, 10).Center().
-					Background(pal.StatusWarnBg).Cursor(ui.CursorPointer).Label("去授权")
-				btn.Children(func() {
-					ui.Text(c, "去授权").FontSize(12).FontWeight(500).TextColor(pal.StatusWarn).SingleLine()
-				})
-				if btn.Clicked() && s.Callbacks.OnOpenAccessibility != nil {
-					s.Callbacks.OnOpenAccessibility()
+		if pal.IsMac {
+			// Row 3: macOS only — 辅助功能
+			rowDivider(c, pal)
+			settingsRow(c, pal).Children(func() {
+				rowLabel(c, "辅助功能", pal)
+				if s.AccessibilityGranted {
+					ui.Row(c).Height(25).Radius(12.5).Padding(0, 10).Gap(5).AlignItems(ui.Center).
+						Background(pal.StatusOkBg).Children(func() {
+						ui.Icon(c, icons.CheckCirc).Size(12.5, 12.5).TextColor(pal.StatusOk)
+						ui.Text(c, "已授权").FontSize(12).FontWeight(500).TextColor(pal.StatusOk).SingleLine()
+					})
+				} else {
+					btn := ui.ButtonBase(c.Key("mac-a11y")).
+						Height(25).Radius(12.5).Padding(0, 10).Center().
+						Background(pal.StatusWarnBg).Cursor(ui.CursorPointer).Label("去授权")
+					btn.Children(func() {
+						ui.Text(c, "去授权").FontSize(12).FontWeight(500).TextColor(pal.StatusWarn).SingleLine()
+					})
+					if btn.Clicked() && s.Callbacks.OnOpenAccessibility != nil {
+						s.Callbacks.OnOpenAccessibility()
+					}
 				}
-			}
-		})
+			})
+		}
 	})
 }
 
