@@ -1,0 +1,17 @@
+# Compiled binaries and packaged bundles
+dist/
+*.exe
+*.app/
+*.dmg
+*.test
+*.out
+*.log
+
+# Local runtime state (if run with a custom data dir inside repo)
+settings.json
+recents.json
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
