@@ -1,5 +1,9 @@
 # 辞达
 
+[![Release](https://img.shields.io/github/v/release/wxiach/Reword)](https://github.com/wxiach/Reword/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/wxiach/Reword/ci.yml?branch=main)](https://github.com/wxiach/Reword/actions/workflows/ci.yml)
+[![License](https://img.shields.io/github/license/wxiach/Reword)](LICENSE)
+
 一款开源的中文文本润色与语音输入工具。聊天、写邮件或写代码时，按下快捷键即可润色当前输入框里的文字；或者按住说话，松开后去掉多余的口头语、整理断句，直接填入当前输入框。
 
 支持 Windows 10/11 与 macOS 13.0+。API 密钥保存在本机，文字和语音只发往你配置的服务商，不经过第三方服务器。
