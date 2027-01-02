@@ -9,7 +9,11 @@ dist/
 
 # Local runtime state (if run with a custom data dir inside repo)
 settings.json
-recents.json
+settings.json.corrupt
+secrets.json
+secrets.json.corrupt
+ducked-sessions.json
+logs/
 
 # OS metadata
 .DS_Store

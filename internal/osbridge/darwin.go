@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"runtime"
 	"strings"
 	"sync"
@@ -20,7 +19,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/permissionflow"
 
-	"hone/internal/doubletap"
+	"reword/internal/doubletap"
 )
 
 const (
@@ -38,6 +37,7 @@ const (
 
 	// CGEventType
 	kCGEventKeyDown                uint32 = 10
+	kCGEventKeyUp                  uint32 = 11
 	kCGEventFlagsChanged           uint32 = 12
 	kCGEventTapDisabledByTimeout   uint32 = 0xFFFFFFFE
 	kCGEventTapDisabledByUserInput uint32 = 0xFFFFFFFF
@@ -70,6 +70,19 @@ const (
 	kVKRightShift   int64  = 0x3C // 60
 	kVKRightOption  int64  = 0x3D // 61
 	kVKRightControl int64  = 0x3E // 62
+	kVKEscape       int64  = 0x35 // 53
+	kVKF1           int64  = 0x7A
+	kVKF2           int64  = 0x78
+	kVKF3           int64  = 0x63
+	kVKF4           int64  = 0x76
+	kVKF5           int64  = 0x60
+	kVKF6           int64  = 0x61
+	kVKF7           int64  = 0x62
+	kVKF8           int64  = 0x64
+	kVKF9           int64  = 0x65
+	kVKF10          int64  = 0x6D
+	kVKF11          int64  = 0x67
+	kVKF12          int64  = 0x6F
 
 	// Magic tag on synthetic CGEventPost keystrokes so cgEventTapCallback ignores our own injections.
 	rewordEventUserData int64 = 0x52455744
@@ -349,14 +362,48 @@ func sendCmdCombo(virtualKey uint16) bool {
 
 func darwinKeyCodeToDoubleTapKey(keyCode int64) doubletap.Key {
 	switch keyCode {
-	case kVKControl, kVKRightControl:
-		return doubletap.KeyCtrl
-	case kVKOption, kVKRightOption:
-		return doubletap.KeyAlt
-	case kVKShift, kVKRightShift:
-		return doubletap.KeyShift
-	case kVKCommand, kVKRightCommand:
-		return doubletap.KeyMeta
+	case kVKControl:
+		return doubletap.KeyLCtrl
+	case kVKRightControl:
+		return doubletap.KeyRCtrl
+	case kVKOption:
+		return doubletap.KeyLAlt
+	case kVKRightOption:
+		return doubletap.KeyRAlt
+	case kVKShift:
+		return doubletap.KeyLShift
+	case kVKRightShift:
+		return doubletap.KeyRShift
+	case kVKCommand:
+		return doubletap.KeyLMeta
+	case kVKRightCommand:
+		return doubletap.KeyRMeta
+	case kVKEscape:
+		return doubletap.KeyEsc
+	case kVKF1:
+		return doubletap.KeyF1
+	case kVKF2:
+		return doubletap.KeyF2
+	case kVKF3:
+		return doubletap.KeyF3
+	case kVKF4:
+		return doubletap.KeyF4
+	case kVKF5:
+		return doubletap.KeyF5
+	case kVKF6:
+		return doubletap.KeyF6
+	case kVKF7:
+		return doubletap.KeyF7
+	case kVKF8:
+		return doubletap.KeyF8
+	case kVKF9:
+		return doubletap.KeyF9
+	case kVKF10:
+		return doubletap.KeyF10
+	case kVKF11:
+		return doubletap.KeyF11
+	case kVKF12:
+		return doubletap.KeyF12
 	default:
 		return doubletap.KeyOther
 	}
@@ -364,13 +411,13 @@ func darwinKeyCodeToDoubleTapKey(keyCode int64) doubletap.Key {
 
 func darwinModMaskForKey(k doubletap.Key) uint64 {
 	switch k {
-	case doubletap.KeyCtrl:
+	case doubletap.KeyCtrl, doubletap.KeyLCtrl, doubletap.KeyRCtrl:
 		return kCGEventFlagMaskControl
-	case doubletap.KeyAlt:
+	case doubletap.KeyAlt, doubletap.KeyLAlt, doubletap.KeyRAlt:
 		return kCGEventFlagMaskAlternate
-	case doubletap.KeyShift:
+	case doubletap.KeyShift, doubletap.KeyLShift, doubletap.KeyRShift:
 		return kCGEventFlagMaskShift
-	case doubletap.KeyMeta:
+	case doubletap.KeyMeta, doubletap.KeyLMeta, doubletap.KeyRMeta:
 		return kCGEventFlagMaskCommand
 	default:
 		return 0
@@ -382,8 +429,19 @@ func darwinKeyEventFromCG(evType uint32, keyCode int64, flags uint64, nowMs int6
 	switch evType {
 	case kCGEventKeyDown:
 		return doubletap.Event{
-			Key:      doubletap.KeyOther,
+			Key:      darwinKeyCodeToDoubleTapKey(keyCode),
 			Type:     doubletap.EventDown,
+			NowMs:    nowMs,
+			Injected: injected,
+		}, true
+	case kCGEventKeyUp:
+		k := darwinKeyCodeToDoubleTapKey(keyCode)
+		if k == doubletap.KeyOther {
+			return doubletap.Event{}, false
+		}
+		return doubletap.Event{
+			Key:      k,
+			Type:     doubletap.EventUp,
 			NowMs:    nowMs,
 			Injected: injected,
 		}, true
@@ -432,18 +490,28 @@ type tapStartResult struct {
 	port    uintptr
 }
 
+type darwinHoldSignal struct {
+	gen    uint64
+	action doubletap.HoldAction
+	armID  uint64
+	delay  int64
+}
+
 // Package-level CGEventTap state (callback allocated once to never leak purego callbacks).
 var (
 	tapLifecycleMu sync.Mutex
 	tapRunLoop     uintptr
 	tapDone        chan struct{}
 	tapPort        atomic.Uintptr
-	tapMode        atomic.Int32 // 0=off, 1=ctrl, 2=alt, 3=shift, 4=meta
+	tapActive      atomic.Bool
 	tapTriggerCh   = make(chan uint64, 8)
+	tapHoldCh      = make(chan darwinHoldSignal, 16)
 
-	tapDetectorMu sync.Mutex
-	tapDetector   *doubletap.Detector
-	tapGen        uint64
+	tapDetectorMu   sync.Mutex
+	tapDetector     *doubletap.Detector
+	tapGen          uint64
+	tapHoldDetector *doubletap.HoldDetector
+	tapHoldGen      uint64
 
 	tapCallbackOnce sync.Once
 	tapCallbackPtr  uintptr
@@ -463,7 +531,7 @@ func cgEventTapCallback(_ uintptr, evTypeRaw uintptr, event uintptr, _ uintptr) 
 		}
 		return event
 	}
-	if tapMode.Load() == 0 || event == 0 {
+	if !tapActive.Load() || event == 0 {
 		return event
 	}
 
@@ -484,11 +552,26 @@ func cgEventTapCallback(_ uintptr, evTypeRaw uintptr, event uintptr, _ uintptr) 
 	if det != nil {
 		triggered = det.OnKeyEvent(dtEv)
 	}
+	hdet := tapHoldDetector
+	hgen := tapHoldGen
+	holdAct := doubletap.HoldActionNone
+	var armID uint64
+	var holdDelay int64
+	if hdet != nil {
+		holdAct, armID = hdet.OnKeyEvent(dtEv)
+		holdDelay = hdet.HoldDelayMs()
+	}
 	tapDetectorMu.Unlock()
 
 	if triggered {
 		select {
 		case tapTriggerCh <- gen:
+		default:
+		}
+	}
+	if holdAct != doubletap.HoldActionNone {
+		select {
+		case tapHoldCh <- darwinHoldSignal{gen: hgen, action: holdAct, armID: armID, delay: holdDelay}:
 		default:
 		}
 	}
@@ -508,7 +591,7 @@ func startTapThread() error {
 
 	ready := make(chan tapStartResult, 1)
 	done := make(chan struct{})
-	eventMask := (uint64(1) << kCGEventKeyDown) | (uint64(1) << kCGEventFlagsChanged)
+	eventMask := (uint64(1) << kCGEventKeyDown) | (uint64(1) << kCGEventKeyUp) | (uint64(1) << kCGEventFlagsChanged)
 
 	go func() {
 		defer close(done)
@@ -567,7 +650,7 @@ func startTapThread() error {
 // stopTapThread stops the CFRunLoop thread and releases the CGEventTap cleanly.
 // Caller must hold tapLifecycleMu.
 func stopTapThread() {
-	tapMode.Store(0)
+	tapActive.Store(false)
 	rl := tapRunLoop
 	done := tapDone
 	tapRunLoop = 0
@@ -588,13 +671,32 @@ func stopTapThread() {
 	}
 }
 
+func syncTapThreadLocked() error {
+	tapDetectorMu.Lock()
+	need := tapDetector != nil || tapHoldDetector != nil
+	tapDetectorMu.Unlock()
+	if !need {
+		stopTapThread()
+		return nil
+	}
+	if err := startTapThread(); err != nil {
+		tapActive.Store(false)
+		return err
+	}
+	tapActive.Store(true)
+	return nil
+}
+
 type darwinBridge struct {
-	mu          sync.Mutex
-	onTrigger   func()
-	activeGen   uint64
-	emitterDone chan struct{}
-	disposed    bool
-	clip        clipboardRestorer
+	mu            sync.Mutex
+	onTrigger     func()
+	activeGen     uint64
+	holdCallbacks HoldCallbacks
+	activeHoldGen uint64
+	armTimer      *time.Timer
+	emitterDone   chan struct{}
+	disposed      bool
+	clip          clipboardRestorer
 }
 
 func New() Bridge {
@@ -620,7 +722,72 @@ func (b *darwinBridge) emitterLoop() {
 			if cb != nil {
 				go cb()
 			}
+		case sig := <-tapHoldCh:
+			b.handleHoldSignal(sig)
 		}
+	}
+}
+
+func (b *darwinBridge) handleHoldSignal(sig darwinHoldSignal) {
+	b.mu.Lock()
+	if b.disposed || sig.gen != b.activeHoldGen {
+		b.mu.Unlock()
+		return
+	}
+	if b.armTimer != nil {
+		b.armTimer.Stop()
+		b.armTimer = nil
+	}
+	cbs := b.holdCallbacks
+	switch sig.action {
+	case doubletap.HoldActionArm:
+		delay := time.Duration(sig.delay) * time.Millisecond
+		if delay <= 0 {
+			delay = time.Duration(doubletap.DefaultHoldDelayMs) * time.Millisecond
+		}
+		gen := sig.gen
+		armID := sig.armID
+		b.armTimer = time.AfterFunc(delay, func() {
+			tapDetectorMu.Lock()
+			started := false
+			if tapHoldDetector != nil && tapHoldGen == gen {
+				started = tapHoldDetector.OnArmFired(armID) == doubletap.HoldActionStart
+			}
+			tapDetectorMu.Unlock()
+			if !started {
+				return
+			}
+			b.mu.Lock()
+			var fn func()
+			if !b.disposed && b.activeHoldGen == gen {
+				fn = b.holdCallbacks.OnStart
+			}
+			b.mu.Unlock()
+			if fn != nil {
+				go fn()
+			}
+		})
+		b.mu.Unlock()
+		if cbs.OnArm != nil {
+			go cbs.OnArm()
+		}
+	case doubletap.HoldActionDisarm:
+		b.mu.Unlock()
+		if cbs.OnDisarm != nil {
+			go cbs.OnDisarm()
+		}
+	case doubletap.HoldActionEnd:
+		b.mu.Unlock()
+		if cbs.OnEnd != nil {
+			go cbs.OnEnd()
+		}
+	case doubletap.HoldActionCancel:
+		b.mu.Unlock()
+		if cbs.OnCancel != nil {
+			go cbs.OnCancel()
+		}
+	default:
+		b.mu.Unlock()
 	}
 }
 
@@ -637,6 +804,12 @@ func (b *darwinBridge) Dispose() {
 	b.disposed = true
 	b.onTrigger = nil
 	b.activeGen = 0
+	b.holdCallbacks = HoldCallbacks{}
+	b.activeHoldGen = 0
+	if b.armTimer != nil {
+		b.armTimer.Stop()
+		b.armTimer = nil
+	}
 	close(b.emitterDone)
 	b.mu.Unlock()
 
@@ -644,6 +817,8 @@ func (b *darwinBridge) Dispose() {
 	tapDetectorMu.Lock()
 	tapGen++
 	tapDetector = nil
+	tapHoldGen++
+	tapHoldDetector = nil
 	tapDetectorMu.Unlock()
 	stopTapThread()
 	tapLifecycleMu.Unlock()
@@ -663,19 +838,6 @@ func (b *darwinBridge) OpenAccessibilitySettings() {
 	}()
 }
 
-func (b *darwinBridge) OpenPath(path string) error {
-	clean, err := sanitizeOpenPath(path)
-	if err != nil {
-		return err
-	}
-	cmd := exec.Command("open", clean)
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	go func() { _ = cmd.Wait() }()
-	return nil
-}
-
 func (b *darwinBridge) SetDoubleTapWatcher(key doubletap.Key, onTrigger func()) error {
 	tapLifecycleMu.Lock()
 	defer tapLifecycleMu.Unlock()
@@ -687,21 +849,9 @@ func (b *darwinBridge) SetDoubleTapWatcher(key doubletap.Key, onTrigger func()) 
 	}
 	b.mu.Unlock()
 
-	var mode int32
-	switch key {
-	case doubletap.KeyCtrl:
-		mode = 1
-	case doubletap.KeyAlt:
-		mode = 2
-	case doubletap.KeyShift:
-		mode = 3
-	case doubletap.KeyMeta:
-		mode = 4
-	default:
-		mode = 0
-	}
+	valid := key != "" && key != doubletap.KeyOther && key != doubletap.KeyEsc
 
-	if mode > 0 && !b.IsAccessibilityGranted() {
+	if valid && !b.IsAccessibilityGranted() {
 		tapDetectorMu.Lock()
 		tapGen++
 		tapDetector = nil
@@ -710,14 +860,14 @@ func (b *darwinBridge) SetDoubleTapWatcher(key doubletap.Key, onTrigger func()) 
 		b.onTrigger = nil
 		b.activeGen = 0
 		b.mu.Unlock()
-		stopTapThread()
+		_ = syncTapThreadLocked()
 		return fmt.Errorf("双击修饰键需先在系统设置中授权辅助功能权限")
 	}
 
 	tapDetectorMu.Lock()
 	tapGen++
 	gen := tapGen
-	if mode == 0 {
+	if !valid {
 		tapDetector = nil
 	} else {
 		tapDetector = doubletap.NewDetector(key, doubletap.DefaultTiming)
@@ -729,16 +879,73 @@ func (b *darwinBridge) SetDoubleTapWatcher(key doubletap.Key, onTrigger func()) 
 	b.activeGen = gen
 	b.mu.Unlock()
 
-	if mode == 0 {
-		stopTapThread()
+	return syncTapThreadLocked()
+}
+
+func (b *darwinBridge) SetHoldKeyWatcher(key doubletap.Key, cb HoldCallbacks) error {
+	tapLifecycleMu.Lock()
+	defer tapLifecycleMu.Unlock()
+
+	b.mu.Lock()
+	if b.disposed {
+		b.mu.Unlock()
 		return nil
 	}
-	if err := startTapThread(); err != nil {
-		tapMode.Store(0)
-		return err
+	if b.armTimer != nil {
+		b.armTimer.Stop()
+		b.armTimer = nil
 	}
-	tapMode.Store(mode)
-	return nil
+	b.mu.Unlock()
+
+	valid := key != "" && key != doubletap.KeyOther && key != doubletap.KeyEsc
+
+	if valid && !b.IsAccessibilityGranted() {
+		tapDetectorMu.Lock()
+		tapHoldGen++
+		tapHoldDetector = nil
+		tapDetectorMu.Unlock()
+		b.mu.Lock()
+		b.holdCallbacks = HoldCallbacks{}
+		b.activeHoldGen = 0
+		b.mu.Unlock()
+		_ = syncTapThreadLocked()
+		return fmt.Errorf("长按快捷键需先在系统设置中授权辅助功能权限")
+	}
+
+	tapDetectorMu.Lock()
+	tapHoldGen++
+	gen := tapHoldGen
+	if !valid {
+		tapHoldDetector = nil
+	} else {
+		tapHoldDetector = doubletap.NewHoldDetector(key, doubletap.DefaultHoldDelayMs)
+	}
+	tapDetectorMu.Unlock()
+
+	b.mu.Lock()
+	b.holdCallbacks = cb
+	b.activeHoldGen = gen
+	b.mu.Unlock()
+
+	return syncTapThreadLocked()
+}
+
+func (b *darwinBridge) CaptureActiveTarget() *TargetWindow {
+	front, err := getFrontmostApp()
+	if err != nil || front.PID == os.Getpid() {
+		return nil
+	}
+	cursor := mygo.Screen.CursorScreenPoint()
+	disp := mygo.Screen.DisplayNearestPoint(cursor)
+	return &TargetWindow{
+		Platform:    "darwin",
+		PID:         front.PID,
+		BundleID:    front.BundleID,
+		ProcessName: front.ProcessName,
+		DisplayID:   disp.ID,
+		AnchorX:     disp.WorkArea.X + disp.WorkArea.Width/2,
+		AnchorY:     disp.WorkArea.Y + disp.WorkArea.Height - 32,
+	}
 }
 
 func (b *darwinBridge) SmartCapture() CaptureResult {

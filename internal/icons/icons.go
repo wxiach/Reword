@@ -48,14 +48,6 @@ var (
 			`</svg>`,
 	))
 
-	RewordTrayTemplate = ui.MustParseSVG([]byte(
-		`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none">` +
-			`<circle cx="5.3" cy="6.35" r="3.45" fill="currentColor"/>` +
-			`<circle cx="18.7" cy="6.35" r="3.45" fill="currentColor"/>` +
-			`<ellipse cx="12.0" cy="13.3" rx="9.8" ry="7.8" fill="currentColor"/>` +
-			`</svg>`,
-	))
-
 	// Theme icons (exact 3 icons: Monitor / Sun / Moon)
 	Monitor = strokeSVG("0 0 24 24", "1.55", `<rect x="2.5" y="3.5" width="19" height="13.5" rx="2"/><path d="M8.5 20.5h7M12 17v3.5"/>`)
 	Sun     = strokeSVG("0 0 24 24", "1.55", `<circle cx="12" cy="12" r="3.8"/><path d="M12 2.5v2M12 19.5v2M5.28 5.28l1.42 1.42M17.3 17.3l1.42 1.42M2.5 12h2M19.5 12h2M6.7 17.3l-1.42 1.42M18.72 5.28l-1.42 1.42"/>`)
@@ -80,22 +72,8 @@ var (
 	CheckCirc = strokeSVG("0 0 16 16", "1.45", `<circle cx="8" cy="8" r="6"/><path d="M5.5 8.2L7.2 9.9L10.7 6.3"/>`)
 	Undo      = strokeSVG("0 0 16 16", "1.5", `<path d="M4.6 6.2H9.6C11.4 6.2 12.8 7.5 12.8 9.2C12.8 10.9 11.4 12.2 9.6 12.2H6.4M4.6 6.2L6.9 4M4.6 6.2L6.9 8.4"/>`)
 	Refresh   = strokeSVG("0 0 16 16", "1.4", `<path d="M13.2 8a5.2 5.2 0 1 1-1.35-3.5M13.2 2.8v2.7h-2.7"/>`)
-
-	// HUD whisper-light icons (strictly monochrome bare ultra-thin strokes, zero disk backdrop, zero color)
-	HudDone = strokeSVG("0 0 16 16", "1.22", `<path d="M3.1 8.3L6.3 11.4L12.9 4.7"/>`)
-	HudUndo = strokeSVG("0 0 16 16", "1.2", `<path d="M4.6 6.2H9.6C11.4 6.2 12.8 7.5 12.8 9.2C12.8 10.9 11.4 12.2 9.6 12.2H6.4M4.6 6.2L6.9 4M4.6 6.2L6.9 8.4"/>`)
-	HudInfo = ui.MustParseSVG([]byte(
-		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="5.0" r="0.78" fill="currentColor"/><path d="M8 7.3V11.3" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>`,
-	))
-	HudError = ui.MustParseSVG([]byte(
-		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.9" stroke="currentColor" stroke-width="1.15" stroke-opacity="0.88"/><path d="M8 4.8V8.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><circle cx="8" cy="11.0" r="0.72" fill="currentColor"/></svg>`,
-	))
+	Mic       = strokeSVG("0 0 24 24", "1.6", `<rect x="9" y="2.8" width="6" height="11.2" rx="3"/><path d="M5.5 11.2a6.5 6.5 0 0 0 13 0M12 17.7v3.5M8.8 21.2h6.4"/>`)
 )
-
-// DrawRewordMark renders the crisp vector Reword brand mark fitted cleanly inside r.
-func DrawRewordMark(p *ui.Painter, r ui.Rect) {
-	p.Image(RewordLogo, r, ui.Contain)
-}
 
 // TrayIconWindowsPNG returns the embedded 64x64 rounded-square RGBA PNG
 // generated from the Option D Speech-Contour Bear master for Windows tray/taskbar.

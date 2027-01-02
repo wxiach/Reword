@@ -2,9 +2,6 @@ package osbridge
 
 import (
 	"context"
-	"errors"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -12,7 +9,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/transfer"
 
-	"hone/internal/doubletap"
+	"reword/internal/doubletap"
 )
 
 type CaptureMode string
@@ -61,6 +58,14 @@ type ReplaceOptions struct {
 	Refocus          bool
 }
 
+type HoldCallbacks struct {
+	OnArm    func()
+	OnDisarm func()
+	OnStart  func()
+	OnEnd    func()
+	OnCancel func()
+}
+
 type Bridge interface {
 	Warmup()
 	Dispose()
@@ -68,8 +73,10 @@ type Bridge interface {
 	OpenAccessibilitySettings()
 	IsScreenCaptureGranted() bool
 	OpenScreenCaptureSettings()
-	OpenPath(path string) error
 	SetDoubleTapWatcher(key doubletap.Key, onTrigger func()) error
+	SetHoldKeyWatcher(key doubletap.Key, cb HoldCallbacks) error
+	CaptureActiveTarget() *TargetWindow
+	IsEditableFocus(target *TargetWindow) bool
 	SmartCapture() CaptureResult
 	CaptureWindowContext(ctx context.Context, target *TargetWindow, draft string) string
 	IsTargetStillForeground(target *TargetWindow) bool
@@ -86,23 +93,6 @@ type ClipboardSnapshot struct {
 
 func normalizeLF(s string) string {
 	return strings.ReplaceAll(s, "\r\n", "\n")
-}
-
-// sanitizeOpenPath validates and normalizes a filesystem path before passing it
-// to explorer.exe / open so empty, missing, or flag-like relative paths are rejected.
-func sanitizeOpenPath(path string) (string, error) {
-	trimmed := strings.TrimSpace(path)
-	if trimmed == "" {
-		return "", errors.New("empty path")
-	}
-	abs, err := filepath.Abs(filepath.Clean(trimmed))
-	if err != nil {
-		return "", err
-	}
-	if _, err := os.Stat(abs); err != nil {
-		return "", err
-	}
-	return abs, nil
 }
 
 func SnapshotClipboard() ClipboardSnapshot {
@@ -161,7 +151,7 @@ func WriteTempClipboard(text string) error {
 type clipboardRestorer struct {
 	mu           sync.Mutex
 	gen          uint64
-	timer        *time.Timer
+	stopTimer    func()
 	pending      bool
 	origSnap     ClipboardSnapshot
 	expectedText string
@@ -169,6 +159,7 @@ type clipboardRestorer struct {
 	snapshotFn func() ClipboardSnapshot
 	readTextFn func() string
 	restoreFn  func(ClipboardSnapshot)
+	afterFn    func(time.Duration, func()) func()
 }
 
 func (r *clipboardRestorer) snapshot() ClipboardSnapshot {
@@ -199,9 +190,9 @@ func (r *clipboardRestorer) restore(snap ClipboardSnapshot) {
 func (r *clipboardRestorer) acquireSnapshot() (ClipboardSnapshot, bool) {
 	r.mu.Lock()
 	if r.pending {
-		if r.timer != nil {
-			r.timer.Stop()
-			r.timer = nil
+		if r.stopTimer != nil {
+			r.stopTimer()
+			r.stopTimer = nil
 		}
 		r.gen++
 		orig := r.origSnap
@@ -225,17 +216,21 @@ func (r *clipboardRestorer) scheduleRestore(expectedText string, snap ClipboardS
 		delay = clipboardRestoreDelay
 	}
 	r.mu.Lock()
-	if r.timer != nil {
-		r.timer.Stop()
+	if r.stopTimer != nil {
+		r.stopTimer()
 	}
 	r.gen++
 	myGen := r.gen
 	r.pending = true
 	r.origSnap = snap
 	r.expectedText = expectedText
-	r.timer = time.AfterFunc(delay, func() {
-		r.fireRestore(myGen)
-	})
+	fire := func() { r.fireRestore(myGen) }
+	if r.afterFn != nil {
+		r.stopTimer = r.afterFn(delay, fire)
+	} else {
+		t := time.AfterFunc(delay, fire)
+		r.stopTimer = func() { t.Stop() }
+	}
 	r.mu.Unlock()
 }
 
@@ -248,7 +243,7 @@ func (r *clipboardRestorer) fireRestore(myGen uint64) {
 	snap := r.origSnap
 	exp := r.expectedText
 	r.pending = false
-	r.timer = nil
+	r.stopTimer = nil
 	r.origSnap = ClipboardSnapshot{}
 	r.expectedText = ""
 	r.mu.Unlock()
@@ -264,9 +259,9 @@ func (r *clipboardRestorer) flushPending() {
 		r.mu.Unlock()
 		return
 	}
-	if r.timer != nil {
-		r.timer.Stop()
-		r.timer = nil
+	if r.stopTimer != nil {
+		r.stopTimer()
+		r.stopTimer = nil
 	}
 	r.gen++
 	snap := r.origSnap

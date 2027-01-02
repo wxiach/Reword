@@ -334,10 +334,10 @@ func (b *darwinBridge) CaptureWindowContext(ctx context.Context, target *TargetW
 			}
 		}
 
-		isIM := IsSidebarChatApp(target)
+		profile := DetectContextCropProfile(target)
 		winW := int(math.Round(meta.bounds.Size.Width))
 		winH := int(math.Round(meta.bounds.Size.Height))
-		crop := ComputeContextCrop(winW, winH, isIM, 0)
+		crop := ComputeContextCropForProfile(winW, winH, profile, 0)
 		if crop.W <= 0 || crop.H <= 0 {
 			done <- ""
 			return
@@ -366,7 +366,7 @@ func (b *darwinBridge) CaptureWindowContext(ctx context.Context, target *TargetW
 		defer cfRelease(cgImg)
 
 		lines := recognizeCGImageWithVision(cgImg)
-		done <- FormatOCRContext(lines, isIM, draft, DefaultContextMaxRunes)
+		done <- FormatOCRContext(lines, profile == CropProfileIM, draft, DefaultContextMaxRunes)
 	}()
 
 	select {

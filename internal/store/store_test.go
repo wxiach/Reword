@@ -9,7 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"hone/internal/providers"
+	"reword/internal/asr"
+	"reword/internal/providers"
 )
 
 type failingSecretStore struct {
@@ -144,29 +145,6 @@ func TestStorePersistenceAndUndoClearKeyRestoresModels(t *testing.T) {
 	if st.GetAPIKey(providers.ProviderDeepSeek) != key {
 		t.Fatal("deepseek key should remain preserved")
 	}
-
-	// Recents cap at 20.
-	for i := 0; i < 25; i++ {
-		st.AddRecent("orig", "polished", "WeChat")
-	}
-	if got := len(st.GetRecents()); got != 20 {
-		t.Fatalf("expected 20 recents, got %d", got)
-	}
-
-	// ClearRecents empties memory and persists cleanly across reload.
-	if err := st.ClearRecents(); err != nil {
-		t.Fatalf("ClearRecents failed: %v", err)
-	}
-	if got := len(st.GetRecents()); got != 0 {
-		t.Fatalf("expected 0 recents after ClearRecents, got %d", got)
-	}
-	reloaded, err := New(dir, "windows", sec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := len(reloaded.GetRecents()); got != 0 {
-		t.Fatalf("expected 0 recents after reload, got %d", got)
-	}
 }
 
 func TestPerProviderRealModelsAndModelMemoryAcrossSwitchesAndRestart(t *testing.T) {
@@ -243,8 +221,8 @@ func TestClearedShortcutPersistsAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.GetSettings().Shortcut != "double:ctrl" {
-		t.Fatalf("expected default double:ctrl, got %q", st.GetSettings().Shortcut)
+	if st.GetSettings().Shortcut != "double:alt" {
+		t.Fatalf("expected default double:alt, got %q", st.GetSettings().Shortcut)
 	}
 	empty := ""
 	if _, err := st.UpdateSettings(SettingsPatch{Shortcut: &empty}); err != nil {
@@ -266,10 +244,6 @@ func TestCorruptJSONAndUTF8BOMAndLegacyMigrationRecovery(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir1, "settings.json"), bomSettings, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	bomRecents := append([]byte{0xEF, 0xBB, 0xBF}, []byte(`[{"id":"1","originalText":"a","polishedText":"b"}]`)...)
-	if err := os.WriteFile(filepath.Join(dir1, "recents.json"), bomRecents, 0o600); err != nil {
-		t.Fatal(err)
-	}
 	st1, err := New(dir1, "windows", NewMemorySecretStore())
 	if err != nil {
 		t.Fatal(err)
@@ -278,14 +252,10 @@ func TestCorruptJSONAndUTF8BOMAndLegacyMigrationRecovery(t *testing.T) {
 	if cfg1.API.ProviderID != providers.ProviderOpenAI || cfg1.API.Model != "" || cfg1.Theme != ThemeDark {
 		t.Fatalf("unconfigured cloud provider with BOM must clear stale model, got %+v", cfg1)
 	}
-	if len(st1.GetRecents()) != 1 {
-		t.Fatalf("expected 1 recent from BOM recents.json, got %d", len(st1.GetRecents()))
-	}
 
-	// 2. Corrupt settings.json & recents.json -> cleanly recovers defaults and backs up corrupt files.
+	// 2. Corrupt settings.json -> cleanly recovers defaults and backs up corrupt file.
 	dir2 := t.TempDir()
 	_ = os.WriteFile(filepath.Join(dir2, "settings.json"), []byte("{not valid json"), 0o600)
-	_ = os.WriteFile(filepath.Join(dir2, "recents.json"), []byte("[broken"), 0o600)
 	st2, err := New(dir2, "darwin", NewMemorySecretStore())
 	if err != nil {
 		t.Fatal(err)
@@ -296,9 +266,6 @@ func TestCorruptJSONAndUTF8BOMAndLegacyMigrationRecovery(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir2, "settings.json.corrupt")); err != nil {
 		t.Fatalf("expected settings.json.corrupt backup: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dir2, "recents.json.corrupt")); err != nil {
-		t.Fatalf("expected recents.json.corrupt backup: %v", err)
 	}
 	th := ThemeLight
 	if _, err := st2.UpdateSettings(SettingsPatch{Theme: &th}); err != nil {
@@ -506,6 +473,86 @@ func TestScreenContextSettingDefaultAndPersistence(t *testing.T) {
 	}
 	if reloaded.GetSettings().ScreenContext {
 		t.Fatal("expected ScreenContext=false persisted across reload")
+	}
+}
+
+func TestVoiceConfigPersistenceAndSecrets(t *testing.T) {
+	dir := t.TempDir()
+	sec := NewMemorySecretStore()
+	st, err := New(dir, "windows", sec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := st.GetSettings()
+	if cfg.Voice.Shortcut != "hold:alt" || cfg.Voice.ProviderID != asr.ProviderDeepSeek || !cfg.Voice.SoundFeedback || cfg.Voice.VolcResourceID != asr.DefaultVolcResourceID {
+		t.Fatalf("unexpected default voice config: %+v", cfg.Voice)
+	}
+
+	nextSc := "hold:ralt"
+	nextProv := asr.ProviderVolcengine
+	nextRes := asr.VolcResourceBig1Duration
+	nextDev := "1"
+	soundOff := false
+	updated, err := st.UpdateVoiceConfig(VoiceConfigPatch{
+		Shortcut:       &nextSc,
+		ProviderID:     &nextProv,
+		VolcResourceID: &nextRes,
+		InputDeviceID:  &nextDev,
+		SoundFeedback:  &soundOff,
+	})
+	if err != nil {
+		t.Fatalf("UpdateVoiceConfig failed: %v", err)
+	}
+	if updated.Voice.Shortcut != "hold:alt" || updated.Voice.ProviderID != nextProv || updated.Voice.VolcResourceID != nextRes || updated.Voice.InputDeviceID != nextDev || updated.Voice.SoundFeedback {
+		t.Fatalf("unexpected updated voice config: %+v", updated.Voice)
+	}
+
+	updated, err = st.SaveVolcAPIKey("volc-secret-12345678")
+	if err != nil || !updated.Voice.HasVolcAPIKey || st.GetVolcAPIKey() != "volc-secret-12345678" {
+		t.Fatalf("SaveVolcAPIKey failed: %+v err=%v", updated.Voice, err)
+	}
+
+	// Clear + Undo restores Volcengine key within TTL, and expires cleanly afterwards.
+	now := time.Unix(1700000000, 0)
+	st.nowFunc = func() time.Time { return now }
+	if updated, err = st.SaveVolcAPIKey(""); err != nil || updated.Voice.HasVolcAPIKey {
+		t.Fatalf("clearing Volc API key failed: %+v err=%v", updated.Voice, err)
+	}
+	now = now.Add(2 * time.Second)
+	updated, restored, err := st.UndoClearVolcAPIKey()
+	if err != nil || !restored || !updated.Voice.HasVolcAPIKey || st.GetVolcAPIKey() != "volc-secret-12345678" {
+		t.Fatalf("UndoClearVolcAPIKey failed: restored=%v cfg=%+v err=%v", restored, updated.Voice, err)
+	}
+	if _, err = st.SaveVolcAPIKey(""); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(6 * time.Second)
+	if _, restored, err = st.UndoClearVolcAPIKey(); err != nil || restored {
+		t.Fatalf("expected expired Volc undo to fail, got restored=%v err=%v", restored, err)
+	}
+	if updated, err = st.SaveVolcAPIKey("volc-secret-12345678"); err != nil {
+		t.Fatal(err)
+	}
+
+	reloaded, err := New(dir, "windows", sec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rcfg := reloaded.GetSettings()
+	if rcfg.Voice.Shortcut != "hold:alt" || rcfg.Voice.ProviderID != nextProv || rcfg.Voice.VolcResourceID != nextRes || rcfg.Voice.InputDeviceID != nextDev || rcfg.Voice.SoundFeedback || !rcfg.Voice.HasVolcAPIKey {
+		t.Fatalf("voice config did not persist across reload: %+v", rcfg.Voice)
+	}
+
+	// Legacy side-specific shortcuts on disk normalize to generic keys on load.
+	legacyDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(legacyDir, "settings.json"), []byte(`{"shortcut":"double:rctrl","voiceShortcut":"hold:lalt"}`), 0o600)
+	legacyStore, err := New(legacyDir, "windows", NewMemorySecretStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lcfg := legacyStore.GetSettings()
+	if lcfg.Shortcut != "double:ctrl" || lcfg.Voice.Shortcut != "hold:alt" {
+		t.Fatalf("expected legacy side-specific shortcuts normalized, got polish=%q voice=%q", lcfg.Shortcut, lcfg.Voice.Shortcut)
 	}
 }
 

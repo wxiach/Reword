@@ -129,4 +129,136 @@ func TestParseMake(t *testing.T) {
 	if Make(KeyAlt) != "double:alt" {
 		t.Fatal("Make mismatch")
 	}
+	if k, ok := Parse("double:rctrl"); !ok || k != KeyRCtrl {
+		t.Fatalf("expected double:rctrl -> KeyRCtrl, got %q %v", k, ok)
+	}
+	if k, ok := ParseHold("hold:rctrl"); !ok || k != KeyRCtrl {
+		t.Fatalf("expected hold:rctrl -> KeyRCtrl, got %q %v", k, ok)
+	}
+	if k, ok := ParseHold("hold:f2"); !ok || k != KeyF2 {
+		t.Fatalf("expected hold:f2 -> KeyF2, got %q %v", k, ok)
+	}
+	if _, ok := ParseHold("double:rctrl"); ok {
+		t.Fatal("double:rctrl must not parse as hold")
+	}
+	if MakeHold(KeyRAlt) != "hold:ralt" {
+		t.Fatal("MakeHold mismatch")
+	}
+	if NormalizeGeneric(KeyLCtrl) != KeyCtrl || NormalizeGeneric(KeyRCtrl) != KeyCtrl {
+		t.Fatal("NormalizeGeneric ctrl mismatch")
+	}
+	if NormalizeGeneric(KeyLAlt) != KeyAlt || NormalizeGeneric(KeyRAlt) != KeyAlt {
+		t.Fatal("NormalizeGeneric alt mismatch")
+	}
+	if NormalizeGeneric(KeyLShift) != KeyShift || NormalizeGeneric(KeyRShift) != KeyShift {
+		t.Fatal("NormalizeGeneric shift mismatch")
+	}
+	if NormalizeGeneric(KeyLMeta) != KeyMeta || NormalizeGeneric(KeyRMeta) != KeyMeta {
+		t.Fatal("NormalizeGeneric meta mismatch")
+	}
+	if NormalizeGeneric(KeyF2) != KeyF2 {
+		t.Fatal("NormalizeGeneric F2 must remain F2")
+	}
+}
+
+func TestSideSpecificDoubleTapAndGenericBackwardCompat(t *testing.T) {
+	// Generic KeyCtrl matches both Left and Right Ctrl.
+	gen := NewDetector(KeyCtrl, DefaultTiming)
+	gen.OnKeyEvent(Event{Key: KeyLCtrl, Type: EventDown, NowMs: 100})
+	gen.OnKeyEvent(Event{Key: KeyLCtrl, Type: EventUp, NowMs: 150})
+	gen.OnKeyEvent(Event{Key: KeyRCtrl, Type: EventDown, NowMs: 220})
+	if !gen.OnKeyEvent(Event{Key: KeyRCtrl, Type: EventUp, NowMs: 260}) {
+		t.Fatal("generic KeyCtrl should match left/right ctrl")
+	}
+
+	// Side-specific KeyRCtrl ignores KeyLCtrl completely.
+	rightOnly := NewDetector(KeyRCtrl, DefaultTiming)
+	rightOnly.OnKeyEvent(Event{Key: KeyLCtrl, Type: EventDown, NowMs: 100})
+	rightOnly.OnKeyEvent(Event{Key: KeyLCtrl, Type: EventUp, NowMs: 140})
+	rightOnly.OnKeyEvent(Event{Key: KeyLCtrl, Type: EventDown, NowMs: 200})
+	if rightOnly.OnKeyEvent(Event{Key: KeyLCtrl, Type: EventUp, NowMs: 240}) {
+		t.Fatal("side-specific KeyRCtrl must not trigger on KeyLCtrl")
+	}
+	rightOnly.OnKeyEvent(Event{Key: KeyRCtrl, Type: EventDown, NowMs: 400})
+	rightOnly.OnKeyEvent(Event{Key: KeyRCtrl, Type: EventUp, NowMs: 450})
+	rightOnly.OnKeyEvent(Event{Key: KeyRCtrl, Type: EventDown, NowMs: 520})
+	if !rightOnly.OnKeyEvent(Event{Key: KeyRCtrl, Type: EventUp, NowMs: 570}) {
+		t.Fatal("side-specific KeyRCtrl should trigger on double Right Ctrl")
+	}
+}
+
+func TestHoldDetectorCoexistenceAndEdgeCases(t *testing.T) {
+	dt := NewDetector(KeyRCtrl, DefaultTiming)
+	hd := NewHoldDetector(KeyRCtrl, DefaultHoldDelayMs)
+
+	// 1. Double-tap Right Ctrl triggers polish ONLY, never hold.
+	if act, _ := hd.OnKeyEvent(Event{Key: KeyRCtrl, Type: EventDown, NowMs: 100}); act != HoldActionArm {
+		t.Fatalf("expected HoldActionArm, got %v", act)
+	}
+	dt.OnKeyEvent(Event{Key: KeyRCtrl, Type: EventDown, NowMs: 100})
+	if act, _ := hd.OnKeyEvent(Event{Key: KeyRCtrl, Type: EventUp, NowMs: 160}); act != HoldActionDisarm {
+		t.Fatalf("quick release must disarm hold, got %v", act)
+	}
+	dt.OnKeyEvent(Event{Key: KeyRCtrl, Type: EventUp, NowMs: 160})
+	act, armID := hd.OnKeyEvent(Event{Key: KeyRCtrl, Type: EventDown, NowMs: 240})
+	if act != HoldActionArm {
+		t.Fatalf("expected second tap arm, got %v", act)
+	}
+	dt.OnKeyEvent(Event{Key: KeyRCtrl, Type: EventDown, NowMs: 240})
+	if act, _ := hd.OnKeyEvent(Event{Key: KeyRCtrl, Type: EventUp, NowMs: 290}); act != HoldActionDisarm {
+		t.Fatalf("second quick release must disarm hold, got %v", act)
+	}
+	if !dt.OnKeyEvent(Event{Key: KeyRCtrl, Type: EventUp, NowMs: 290}) {
+		t.Fatal("double-tap should trigger polish")
+	}
+	// Stale arm timer firing later must be ignored.
+	if hd.OnArmFired(armID) != HoldActionNone {
+		t.Fatal("stale armID must not start hold")
+	}
+
+	// 2. Clean hold >= 290ms triggers hold start and release triggers hold end, never double-tap.
+	act, armID = hd.OnKeyEvent(Event{Key: KeyRCtrl, Type: EventDown, NowMs: 1000})
+	dt.OnKeyEvent(Event{Key: KeyRCtrl, Type: EventDown, NowMs: 1000})
+	if act != HoldActionArm {
+		t.Fatalf("expected arm, got %v", act)
+	}
+	// Key repeat while holding must not re-arm.
+	if repAct, _ := hd.OnKeyEvent(Event{Key: KeyRCtrl, Type: EventDown, NowMs: 1150}); repAct != HoldActionNone {
+		t.Fatalf("key repeat must be HoldActionNone, got %v", repAct)
+	}
+	if hd.OnArmFired(armID) != HoldActionStart {
+		t.Fatal("arm timer should start hold")
+	}
+	if !hd.IsHolding() {
+		t.Fatal("expected IsHolding=true")
+	}
+	if endAct, _ := hd.OnKeyEvent(Event{Key: KeyRCtrl, Type: EventUp, NowMs: 2000}); endAct != HoldActionEnd {
+		t.Fatalf("release during hold must emit HoldActionEnd, got %v", endAct)
+	}
+	if dt.OnKeyEvent(Event{Key: KeyRCtrl, Type: EventUp, NowMs: 2000}) {
+		t.Fatal("long hold must never trigger double-tap")
+	}
+
+	// 3. Right Ctrl + C combo disarms hold cleanly.
+	_, armID = hd.OnKeyEvent(Event{Key: KeyRCtrl, Type: EventDown, NowMs: 3000})
+	if disAct, _ := hd.OnKeyEvent(Event{Key: KeyOther, Type: EventDown, NowMs: 3050}); disAct != HoldActionDisarm {
+		t.Fatalf("combo key during pending arm must disarm, got %v", disAct)
+	}
+	if hd.OnArmFired(armID) != HoldActionNone {
+		t.Fatal("disarmed combo must not start hold")
+	}
+	hd.OnKeyEvent(Event{Key: KeyOther, Type: EventUp, NowMs: 3090})
+	hd.OnKeyEvent(Event{Key: KeyRCtrl, Type: EventUp, NowMs: 3120})
+
+	// 4. Esc during active hold cancels recording cleanly.
+	_, armID = hd.OnKeyEvent(Event{Key: KeyRCtrl, Type: EventDown, NowMs: 4000})
+	if hd.OnArmFired(armID) != HoldActionStart {
+		t.Fatal("expected start before esc cancel")
+	}
+	if cAct, _ := hd.OnKeyEvent(Event{Key: KeyEsc, Type: EventDown, NowMs: 4500}); cAct != HoldActionCancel {
+		t.Fatalf("Esc during hold must cancel, got %v", cAct)
+	}
+	if upAct, _ := hd.OnKeyEvent(Event{Key: KeyRCtrl, Type: EventUp, NowMs: 4600}); upAct != HoldActionNone {
+		t.Fatalf("release after Esc cancel must be HoldActionNone, got %v", upAct)
+	}
 }

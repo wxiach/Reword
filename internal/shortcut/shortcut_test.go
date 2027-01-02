@@ -1,28 +1,45 @@
 package shortcut
 
 import (
-	"slices"
 	"testing"
 )
 
-func TestDefaultAndRecommendedForPlatform(t *testing.T) {
-	if got := DefaultForPlatform("windows"); got != "double:ctrl" {
-		t.Fatalf("DefaultForPlatform(windows) = %q, want double:ctrl", got)
+func TestDefaultsAndNormalize(t *testing.T) {
+	if got := DefaultForPlatform("windows"); got != "double:alt" {
+		t.Fatalf("DefaultForPlatform(windows) = %q, want double:alt", got)
 	}
 	if got := DefaultForPlatform("darwin"); got != "double:alt" {
 		t.Fatalf("DefaultForPlatform(darwin) = %q, want double:alt", got)
 	}
-
-	winRec := RecommendedForPlatform("windows")
-	wantWin := []string{"double:ctrl", "double:alt"}
-	if !slices.Equal(winRec, wantWin) {
-		t.Fatalf("RecommendedForPlatform(windows) = %v, want %v", winRec, wantWin)
+	if got := DefaultVoiceForPlatform("windows"); got != "hold:alt" {
+		t.Fatalf("DefaultVoiceForPlatform(windows) = %q, want hold:alt", got)
+	}
+	if got := DefaultVoiceForPlatform("darwin"); got != "hold:alt" {
+		t.Fatalf("DefaultVoiceForPlatform(darwin) = %q, want hold:alt", got)
 	}
 
-	macRec := RecommendedForPlatform("darwin")
-	wantMac := []string{"double:alt", "double:ctrl"}
-	if !slices.Equal(macRec, wantMac) {
-		t.Fatalf("RecommendedForPlatform(darwin) = %v, want %v", macRec, wantMac)
+	normCases := []struct {
+		in   string
+		want string
+	}{
+		{"double:lctrl", "double:ctrl"},
+		{"double:rctrl", "double:ctrl"},
+		{"double:lalt", "double:alt"},
+		{"double:ralt", "double:alt"},
+		{"double:lshift", "double:shift"},
+		{"double:rmeta", "double:meta"},
+		{"hold:lctrl", "hold:ctrl"},
+		{"hold:rctrl", "hold:ctrl"},
+		{"hold:lalt", "hold:alt"},
+		{"hold:ralt", "hold:alt"},
+		{"hold:f2", "hold:f2"},
+		{"Alt+Q", "Alt+Q"},
+		{"  ", ""},
+	}
+	for _, tc := range normCases {
+		if got := Normalize(tc.in); got != tc.want {
+			t.Errorf("Normalize(%q) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }
 
@@ -33,9 +50,18 @@ func TestFormatDisplay(t *testing.T) {
 		want     string
 	}{
 		{"double:ctrl", "windows", "双击 Ctrl"},
+		{"double:rctrl", "windows", "双击右 Ctrl"},
 		{"double:meta", "windows", "双击 Win"},
 		{"double:alt", "darwin", "双击 ⌥"},
+		{"double:ralt", "darwin", "双击右 ⌥"},
+		{"double:rmeta", "darwin", "双击右 ⌘"},
 		{"double:meta", "darwin", "双击 ⌘"},
+		{"hold:rctrl", "windows", "长按右 Ctrl"},
+		{"hold:ralt", "windows", "长按右 Alt"},
+		{"hold:ralt", "darwin", "长按右 ⌥"},
+		{"hold:rmeta", "darwin", "长按右 ⌘"},
+		{"hold:f2", "windows", "长按 F2"},
+		{"hold:f2", "darwin", "长按 F2"},
 		{"Option+Q", "darwin", "⌥Q"},
 		{"option+space", "darwin", "⌥Space"},
 		{"cmd+shift+p", "darwin", "⌘⇧P"},

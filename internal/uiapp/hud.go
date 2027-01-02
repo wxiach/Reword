@@ -1,6 +1,7 @@
 package uiapp
 
 import (
+	"fmt"
 	"math"
 	"runtime"
 	"strings"
@@ -8,13 +9,14 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"hone/internal/icons"
+	"reword/internal/icons"
 )
 
 type HudKind string
 
 const (
 	HudHidden    HudKind = "hidden"
+	HudRecording HudKind = "recording"
 	HudPolishing HudKind = "polishing"
 	HudDone      HudKind = "done"
 	HudInfo      HudKind = "info"
@@ -27,6 +29,7 @@ const (
 	HudActionNone          HudAction = ""
 	HudActionRetry         HudAction = "retry"
 	HudActionSettings      HudAction = "settings"
+	HudActionVoiceSettings HudAction = "voice-settings"
 	HudActionAccessibility HudAction = "accessibility"
 )
 
@@ -35,16 +38,19 @@ const (
 const HudExitDuration = 210 * time.Millisecond
 
 type HudState struct {
-	Kind       HudKind
-	Message    string
-	CopiedOnly bool
-	Action     HudAction
+	Kind             HudKind
+	Message          string
+	CopiedOnly       bool
+	Action           HudAction
+	AudioLevel       float32 // [0, 1] live microphone RMS level during HudRecording
+	RemainingSeconds int     // >0 only during the final countdown window of HudRecording
 }
 
 type HudCallbacks struct {
 	OnCancel            func()
 	OnRetry             func()
 	OnOpenSettings      func()
+	OnOpenVoiceSettings func()
 	OnOpenAccessibility func()
 	OnDismiss           func()
 	OnHoverChanged      func(hovered bool)
@@ -122,12 +128,8 @@ func (h *HudController) View(c *ui.Context) {
 	isHiddenOrExiting := h.State.Kind == HudHidden || h.Exiting
 	hudPal := pal
 
-	pillH := float32(36)
-	pillR := float32(18)
-	if isMac {
-		pillH = 40
-		pillR = 20
-	}
+	pillH := float32(40)
+	pillR := float32(20)
 
 	const errCloseSlotW = float32(30) // 6px bridge + 24px detached circular close orb
 
@@ -198,22 +200,24 @@ func (h *HudController) View(c *ui.Context) {
 		}
 		h.hadVisibleFrame = true
 
-		hasRightControl := h.State.Kind == HudPolishing ||
+		hasRightControl := h.State.Kind == HudRecording ||
+			h.State.Kind == HudPolishing ||
 			(isError && h.State.Action != HudActionNone)
 
 		if isCheckmarkOnly {
 			pill.Width(pillH)
+		} else if h.State.Kind == HudRecording {
+			// Symmetric left/right padding with equal-width waveform (24px) and close button (24px)
+			// keeps "聆听中" optically dead-center inside the pill.
+			pill.Padding(6, 10, 6, 10)
 		} else {
-			padLeft := float32(14)
+			padLeft := float32(15)
 			if isError || h.State.Kind == HudInfo {
-				padLeft = 15
+				padLeft = 16
 			}
 			padRight := padLeft
 			if hasRightControl {
-				padRight = 7
-				if isMac {
-					padRight = 6
-				}
+				padRight = 8
 			}
 			pill.Padding(6, padRight, 6, padLeft)
 		}
@@ -222,7 +226,37 @@ func (h *HudController) View(c *ui.Context) {
 
 		pill.Children(func() {
 			switch h.State.Kind {
+			case HudRecording:
+				ui.Row(c.Key("hud-body-recording")).
+					Gap(10).
+					AlignItems(ui.Center).
+					Shrink(0).
+					Transition(ui.ElementTransition{
+						Exit:         &ui.Motion{Opacity: 0, Scale: 0.90},
+						ExitDuration: 85 * time.Millisecond,
+						ExitEase:     ui.EaseOut,
+					}).
+					Children(func() {
+						label := "聆听中"
+						if h.State.RemainingSeconds > 0 {
+							label = fmt.Sprintf("剩余 %d 秒", h.State.RemainingSeconds)
+						}
+						drawVoiceWaveBars(c, hudPal.InkPrimary, h.State.AudioLevel)
+						hudLabel(c, label, hudPal.InkPrimary, hudPal)
+						hudCloseButton(c, hudPal, "取消录音", func() {
+							if h.Callbacks.OnCancel != nil {
+								h.Callbacks.OnCancel()
+							}
+						})
+					})
+
 			case HudPolishing:
+				label := strings.TrimSpace(h.State.Message)
+				cancelLabel := "取消"
+				if label == "" {
+					label = "润色中"
+					cancelLabel = "取消润色"
+				}
 				ui.Row(c.Key("hud-body-polishing")).
 					Gap(7).
 					AlignItems(ui.Center).
@@ -234,8 +268,8 @@ func (h *HudController) View(c *ui.Context) {
 					}).
 					Children(func() {
 						drawOrganicWaveBars(c, hudPal.InkPrimary)
-						hudLabel(c, "润色中", hudPal.InkPrimary, hudPal)
-						hudCloseButton(c, hudPal, "取消润色", func() {
+						hudLabel(c, label, hudPal.InkPrimary, hudPal)
+						hudCloseButton(c, hudPal, cancelLabel, func() {
 							if h.Callbacks.OnCancel != nil {
 								h.Callbacks.OnCancel()
 							}
@@ -296,6 +330,12 @@ func (h *HudController) View(c *ui.Context) {
 								hudActionPill(c, "去设置", hudPal, func() {
 									if h.Callbacks.OnOpenSettings != nil {
 										h.Callbacks.OnOpenSettings()
+									}
+								})
+							case HudActionVoiceSettings:
+								hudActionPill(c, "去设置", hudPal, func() {
+									if h.Callbacks.OnOpenVoiceSettings != nil {
+										h.Callbacks.OnOpenVoiceSettings()
 									}
 								})
 							case HudActionAccessibility:
@@ -403,8 +443,7 @@ func hudDetachedCloseOrb(c *ui.Context, pal Palette, isMac bool, ariaLabel strin
 // baseline, including during cross-platform macOS previews on Windows), while
 // real macOS uses PingFang SC's native centered ellipsis and preserving the
 // exact Unicode text string for accessibility and tests.
-func cjkEllipsisText(c *ui.Context, text string, pal Palette) ui.Element {
-	_ = pal
+func cjkEllipsisText(c *ui.Context, text string) ui.Element {
 	if runtime.GOOS != "darwin" && strings.ContainsRune(text, '…') {
 		parts := strings.Split(text, "…")
 		spans := make([]ui.Span, 0, len(parts)*2-1)
@@ -426,19 +465,17 @@ func cjkEllipsisText(c *ui.Context, text string, pal Palette) ui.Element {
 }
 
 func hudLabel(c *ui.Context, text string, color ui.Color, pal Palette) {
-	weight := 400
-	size := float32(12.5)
+	weight := 500
+	size := float32(14)
 	if pal.IsMac {
-		weight = 500
-		size = 13
+		size = 13.5
 	}
-	cjkEllipsisText(c, text, pal).
+	cjkEllipsisText(c, text).
 		FontSize(size).
 		FontWeight(weight).
 		TextColor(color).
 		SingleLine().
-		MaxWidth(310).
-		Padding(0, 2, 0, 0)
+		MaxWidth(310)
 }
 
 func hudActionPill(c *ui.Context, label string, pal Palette, onClick func()) {
@@ -466,8 +503,8 @@ func hudActionPill(c *ui.Context, label string, pal Palette, onClick func()) {
 
 func hudCloseButton(c *ui.Context, pal Palette, ariaLabel string, onClick func()) {
 	btn := ui.ButtonBase(c.Key("hud-close")).
-		Size(22, 22).
-		Radius(11).
+		Size(24, 24).
+		Radius(12).
 		Center().
 		Shrink(0).
 		Background(ui.Transparent).
@@ -479,7 +516,7 @@ func hudCloseButton(c *ui.Context, pal Palette, ariaLabel string, onClick func()
 		ink = pal.InkPrimary
 	}
 	btn.Children(func() {
-		ui.Icon(c, icons.HudClose).Size(9.5, 9.5).TextColor(ink)
+		ui.Icon(c, icons.HudClose).Size(10, 10).TextColor(ink)
 	})
 	if btn.Clicked() && onClick != nil {
 		onClick()
@@ -515,6 +552,61 @@ func drawAnimatedCheckmark(c *ui.Context, size float32, ink ui.Color, drawProgre
 		p.Transform(ui.Scaling(scale, scale), cx, cy, func() {
 			p.StrokePath(path.Trim(0, prog), strokeW, ink.Alpha(alpha))
 		})
+	})
+}
+
+// drawVoiceWaveBars renders 5 vivid acoustic bars driven by the live dBFS microphone level.
+// At silence they rest as subtle low dots; while speaking they bounce dynamically up to 19px.
+func drawVoiceWaveBars(c *ui.Context, ink ui.Color, level float32) {
+	ui.Box(c.Key("hud-voice-wave")).Size(24, 20).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
+		p.AnimationFrame()
+		t := float64(p.Now().UnixMilli()%60000) / 1000.0
+		lvl := float64(level)
+		if lvl < 0 {
+			lvl = 0
+		}
+		if lvl > 1 {
+			lvl = 1
+		}
+
+		const (
+			barW = float32(2.6)
+			gap  = float32(2.4)
+		)
+		specs := [5]struct {
+			env   float64
+			freq1 float64
+			p1    float64
+			freq2 float64
+			p2    float64
+		}{
+			{0.68, 10.5, 0.3, 16.7, 1.2},
+			{0.92, 12.8, 1.9, 19.3, 0.5},
+			{1.00, 11.4, 3.1, 17.9, 2.4},
+			{0.90, 13.5, 0.8, 20.1, 1.7},
+			{0.66, 9.8, 2.5, 15.6, 0.9},
+		}
+
+		totalW := 5*barW + 4*gap
+		startX := r.X + (r.W-totalW)/2
+		cy := r.Y + r.H/2
+
+		for i, sp := range specs {
+			// Dual-harmonic modulation gives each bar lively independent motion while speaking.
+			mod := 0.55*(0.5+0.5*math.Sin(t*sp.freq1+sp.p1)) + 0.45*(0.5+0.5*math.Sin(t*sp.freq2+sp.p2))
+			// Idle gentle breath (3.2..4.6px) vs full energetic voice bounce (up to ~19px).
+			idleH := 3.2 + 1.4*mod*sp.env
+			voiceBoost := math.Pow(lvl, 0.82) * sp.env * (0.42 + 0.58*mod) * 16.0
+			h := float32(idleH + voiceBoost)
+			if h > r.H {
+				h = r.H
+			}
+			alpha := float32(0.48 + math.Min(lvl*0.52, 0.52))
+
+			x := startX + float32(i)*(barW+gap)
+			y := cy - h/2
+			p.Fill(ui.Rect{X: x, Y: y, W: barW, H: h}, ink.Alpha(alpha), barW/2)
+		}
 	})
 }
 
@@ -615,8 +707,15 @@ func EstimatedHudWidth(state HudState) int {
 	}
 
 	msg := state.Message
-	if state.Kind == HudPolishing {
+	if state.Kind == HudPolishing && strings.TrimSpace(msg) == "" {
 		msg = "润色中"
+	}
+	if state.Kind == HudRecording {
+		if state.RemainingSeconds > 0 {
+			msg = fmt.Sprintf("剩余 %d 秒", state.RemainingSeconds)
+		} else {
+			msg = "聆听中"
+		}
 	}
 
 	textW := estimateTextWidthDIP(msg, 13.0) + 4
@@ -626,16 +725,19 @@ func EstimatedHudWidth(state HudState) int {
 
 	var w int
 	switch state.Kind {
+	case HudRecording:
+		// left pad (10) + wave (24) + gap (10) + text + gap (10) + close (24) + right pad (10)
+		w = 10 + 24 + 10 + textW + 10 + 24 + 10
 	case HudPolishing:
-		// left pad (14) + wave (18) + gap (7) + text + gap (7) + close (22) + right pad (6)
-		w = 14 + 18 + 7 + textW + 7 + 22 + 6
+		// left pad (15) + wave (18) + gap (7) + text + gap (7) + close (24) + right pad (8)
+		w = 15 + 18 + 7 + textW + 7 + 24 + 8
 	case HudError:
 		// Iconless capsule; close button reveals on hover only.
 		w = 15 + textW
 		switch state.Action {
 		case HudActionRetry:
 			w += 8 + 44 + 6
-		case HudActionSettings, HudActionAccessibility:
+		case HudActionSettings, HudActionVoiceSettings, HudActionAccessibility:
 			w += 8 + 56 + 6
 		default:
 			w += 15
@@ -654,18 +756,4 @@ func EstimatedHudWidth(state HudState) int {
 		w = 468
 	}
 	return w
-}
-
-// AutoHideDuration returns the default auto-dismiss duration for each HUD state.
-func AutoHideDuration(kind HudKind) time.Duration {
-	switch kind {
-	case HudDone:
-		return 1400 * time.Millisecond
-	case HudInfo:
-		return 2000 * time.Millisecond
-	case HudError:
-		return 5200 * time.Millisecond
-	default:
-		return 0
-	}
 }

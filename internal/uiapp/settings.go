@@ -2,28 +2,27 @@ package uiapp
 
 import (
 	"fmt"
-	"math"
 	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 
-	"hone/internal/doubletap"
-	"hone/internal/icons"
-	"hone/internal/providers"
-	"hone/internal/shortcut"
-	"hone/internal/store"
+	"reword/internal/asr"
+	"reword/internal/audio"
+	"reword/internal/doubletap"
+	"reword/internal/icons"
+	"reword/internal/providers"
+	"reword/internal/shortcut"
+	"reword/internal/store"
 )
-
-const customShortcutSentinel = "__custom_record__"
 
 type SettingsPage int
 
 const (
 	PageSettings SettingsPage = iota
 	PageModel
+	PageVoice
 	PageAbout
-	PageRecents
 )
 
 type ShortcutStatus struct {
@@ -39,25 +38,34 @@ type KeyNotice struct {
 }
 
 type SettingsCallbacks struct {
-	OnShortcutChange    func(acc string)
-	OnProviderChange    func(id providers.ProviderID)
-	OnModelChange       func(model string)
-	OnModelDropdownOpen func(id providers.ProviderID)
-	OnRefreshModels     func(id providers.ProviderID)
-	OnCommitAPIKey      func(providerID providers.ProviderID, model string, rawKey string, skipVerify bool)
-	OnClearAPIKey       func(providerID providers.ProviderID)
-	OnUndoClearAPIKey   func()
-	OnRevealAPIKey      func(providerID providers.ProviderID) string
-	OnThemeChange       func(theme store.ThemePreference)
-	OnRestoreClipChange   func(v bool)
+	OnShortcutChange      func(acc string)
+	OnVoiceShortcutChange func(acc string)
+	OnProviderChange      func(id providers.ProviderID)
+	OnModelChange         func(model string)
+	OnModelDropdownOpen   func(id providers.ProviderID)
+	OnRefreshModels       func(id providers.ProviderID)
+	OnCommitAPIKey        func(providerID providers.ProviderID, model string, rawKey string, skipVerify bool)
+	OnClearAPIKey         func(providerID providers.ProviderID)
+	OnUndoClearAPIKey     func()
+	OnRevealAPIKey        func(providerID providers.ProviderID) string
+	OnVoiceProviderChange func(id asr.ProviderID)
+	OnVolcResourceChange  func(resID string)
+	OnCommitVolcAPIKey    func(rawKey string, skipVerify bool)
+	OnClearVolcAPIKey     func()
+	OnUndoClearVolcAPIKey func()
+	OnRevealVolcAPIKey    func() string
+	OnTestDeepSeekASR     func()
+	OnVoiceDeviceChange   func(devID string)
+	OnRefreshVoiceDevices func()
+	OnVoiceSoundChange    func(v bool)
+	OnVoicePageActive     func(active bool)
+	OnThemeChange         func(theme store.ThemePreference)
 	OnScreenContextChange func(v bool)
 	OnLaunchAtLogin       func(v bool)
 	OnOpenAccessibility   func()
 	OnOpenScreenCapture   func()
-	OnCopyRecent        func(key string, text string)
-	OnClearRecents      func()
-	OnHideWindow        func()
-	OnRecordingChange   func(recording bool)
+	OnHideWindow          func()
+	OnRecordingChange     func(recording bool)
 }
 
 type SettingsController struct {
@@ -68,137 +76,162 @@ type SettingsController struct {
 	Page                 SettingsPage
 	Version              string
 	Settings             store.Settings
-	Recents              []store.RecentRecord
-	CopiedRecentKey      string
 	ShortcutStatus       ShortcutStatus
+	VoiceShortcutStatus  ShortcutStatus
 	RemoteModels         map[providers.ProviderID][]string
 	FetchingModels       bool
+	InputDevices         []audio.Device
+	MicLevel             float32
+	MicError             string
 	Callbacks            SettingsCallbacks
 
-	aboutDirect         bool
-	modelDirect         bool
-	recentsDirect       bool
-	confirmClearRecents bool
+	aboutDirect bool
+	modelDirect bool
+	voiceDirect bool
 
 	// Shortcut inline recorder state
-	recording      bool
-	lastModTapKey  doubletap.Key
-	lastModTapTime time.Time
-	recorderHandle ui.Handle
+	recording           bool
+	recordingVoice      bool
+	lastModTapKey       doubletap.Key
+	lastModTapTime      time.Time
+	recorderHandle      ui.Handle
+	voiceRecorderHandle ui.Handle
 
-	// API key inline editor state
-	KeyDraft         string
-	KeyDirty         bool
-	KeyVisible       bool
-	RevealedSavedKey string
-	HasRevealed      bool
-	VerifyingKey     bool
-	JustSavedKey     bool
-	VerifyError      string
-	Notice           *KeyNotice
-	keyInputHandle   ui.Handle
-	keyBoxHandle     ui.Handle
-	keySession       int
-	pendingFocusKey  bool
+	// Inline API key editors (shared state machine for Model & Volcengine ASR)
+	APIKey  KeyEditor
+	VolcKey KeyEditor
 
-	// Dropdown open states (exposed for automated visual verification / previews)
-	ShortcutMenuOpen bool
-	ProviderMenuOpen bool
-	ModelMenuOpen    bool
+	DeepSeekASRTesting bool
+	DeepSeekASRStatus  string
+	DeepSeekASRError   bool
+
+	// Dropdown open states
+	ModelMenuOpen        bool
+	VolcResourceMenuOpen bool
+	MicDeviceMenuOpen    bool
 
 	settingsScroll ui.ScrollState
 	modelScroll    ui.ScrollState
-	recentsScroll  ui.ScrollState
+	voiceScroll    ui.ScrollState
 }
+
+const defaultAppVersion = "0.1.0"
 
 func NewSettingsController(platform string, initial store.Settings) *SettingsController {
 	return &SettingsController{
 		Platform:             platform,
 		ScreenCaptureGranted: platform != "darwin",
-		Version:              "1.0.0",
+		Version:              defaultAppVersion,
 		Settings:             initial,
-		RemoteModels: make(map[providers.ProviderID][]string),
+		RemoteModels:         make(map[providers.ProviderID][]string),
+		InputDevices:         []audio.Device{{ID: "", Name: "跟随系统默认", IsDefault: true}},
 		ShortcutStatus: ShortcutStatus{
 			Accelerator: initial.Shortcut,
 			Registered:  true,
 		},
+		VoiceShortcutStatus: ShortcutStatus{
+			Accelerator: initial.Voice.Shortcut,
+			Registered:  true,
+		},
+	}
+}
+
+func (s *SettingsController) closeMenus() {
+	s.ModelMenuOpen = false
+	s.VolcResourceMenuOpen = false
+	s.MicDeviceMenuOpen = false
+}
+
+func (s *SettingsController) notifyVoicePageActive(active bool) {
+	if s.Callbacks.OnVoicePageActive != nil {
+		s.Callbacks.OnVoicePageActive(active)
 	}
 }
 
 // OpenModel switches the window to the dedicated Model & API Key sub-page, clearing open menus and recording.
 // When direct is true (e.g. opened from HUD error or first-launch onboarding), pressing Escape hides the window.
 func (s *SettingsController) OpenModel(direct bool) {
+	wasVoice := s.Page == PageVoice
 	s.Page = PageModel
 	s.modelDirect = direct
 	s.aboutDirect = false
-	s.recentsDirect = false
-	s.confirmClearRecents = false
-	s.ShortcutMenuOpen = false
-	s.ProviderMenuOpen = false
-	s.ModelMenuOpen = false
+	s.voiceDirect = false
+	s.closeMenus()
 	s.SetRecording(false)
+	s.SetVoiceRecording(false)
+	if wasVoice {
+		s.notifyVoicePageActive(false)
+	}
+}
+
+// OpenVoice switches the window to the Voice Input sub-page.
+func (s *SettingsController) OpenVoice(direct bool) {
+	wasVoice := s.Page == PageVoice
+	s.Page = PageVoice
+	s.voiceDirect = direct
+	s.aboutDirect = false
+	s.modelDirect = false
+	s.closeMenus()
+	s.SetRecording(false)
+	s.SetVoiceRecording(false)
+	if !wasVoice {
+		s.notifyVoicePageActive(true)
+	}
 }
 
 // OpenAbout switches the window to the native About page, clearing open menus and recording.
 // When direct is true (e.g. opened from system tray), pressing Escape hides the window.
 func (s *SettingsController) OpenAbout(direct bool) {
+	wasVoice := s.Page == PageVoice
 	s.Page = PageAbout
 	s.aboutDirect = direct
 	s.modelDirect = false
-	s.recentsDirect = false
-	s.confirmClearRecents = false
-	s.ShortcutMenuOpen = false
-	s.ProviderMenuOpen = false
-	s.ModelMenuOpen = false
+	s.voiceDirect = false
+	s.closeMenus()
 	s.SetRecording(false)
-}
-
-// OpenRecents switches the window to the Recents history sub-page.
-// When direct is true (e.g. opened from system tray), pressing Escape hides the window.
-func (s *SettingsController) OpenRecents(direct bool) {
-	s.Page = PageRecents
-	s.recentsDirect = direct
-	s.aboutDirect = false
-	s.modelDirect = false
-	s.confirmClearRecents = false
-	s.ShortcutMenuOpen = false
-	s.ProviderMenuOpen = false
-	s.ModelMenuOpen = false
-	s.SetRecording(false)
+	s.SetVoiceRecording(false)
+	if wasVoice {
+		s.notifyVoicePageActive(false)
+	}
 }
 
 // BackToSettings switches back to the main Settings page, clearing open menus and recording.
 func (s *SettingsController) BackToSettings() {
+	wasVoice := s.Page == PageVoice
 	s.Page = PageSettings
 	s.aboutDirect = false
 	s.modelDirect = false
-	s.recentsDirect = false
-	s.confirmClearRecents = false
-	s.ShortcutMenuOpen = false
-	s.ProviderMenuOpen = false
-	s.ModelMenuOpen = false
+	s.voiceDirect = false
+	s.closeMenus()
 	s.SetRecording(false)
-	if !s.VerifyingKey && !s.KeyDirty && s.HasRevealed {
-		s.ResetKeyEditor()
+	s.SetVoiceRecording(false)
+	s.APIKey.ResetIfRevealedIdle()
+	s.VolcKey.ResetIfRevealedIdle()
+	if wasVoice {
+		s.notifyVoicePageActive(false)
 	}
 }
 
+func (s *SettingsController) ResetVolcKeyEditor() {
+	s.VolcKey.Reset()
+}
+
+func (s *SettingsController) FocusVolcAPIKey() {
+	if s.Page != PageVoice {
+		s.OpenVoice(s.voiceDirect)
+	}
+	s.VolcKey.Focus()
+}
+
 func (s *SettingsController) ResetKeyEditor() {
-	s.KeyDraft = ""
-	s.KeyDirty = false
-	s.KeyVisible = false
-	s.RevealedSavedKey = ""
-	s.HasRevealed = false
-	s.pendingFocusKey = false
-	s.keySession++
+	s.APIKey.Reset()
 }
 
 func (s *SettingsController) FocusAPIKey() {
 	if s.Page != PageModel {
 		s.OpenModel(s.modelDirect)
 	}
-	s.pendingFocusKey = true
-	s.keyInputHandle.Focus()
+	s.APIKey.Focus()
 }
 
 func (s *SettingsController) providerConfigured(id providers.ProviderID) bool {
@@ -218,38 +251,42 @@ func (s *SettingsController) providerConfigured(id providers.ProviderID) bool {
 	return s.Settings.API.ConfiguredProviders[id]
 }
 
-// SetRecording enters or exits shortcut recording mode and notifies OnRecordingChange on transitions.
+// SetRecording enters or exits polish shortcut recording mode and notifies OnRecordingChange on transitions.
 func (s *SettingsController) SetRecording(v bool) {
 	if s.recording == v {
 		return
 	}
+	wasAny := s.recording || s.recordingVoice
 	s.recording = v
 	s.lastModTapKey = ""
 	s.lastModTapTime = time.Time{}
 	if v {
-		s.ShortcutMenuOpen = false
-		s.ProviderMenuOpen = false
-		s.ModelMenuOpen = false
+		s.recordingVoice = false
+		s.closeMenus()
 		s.recorderHandle.Focus()
 	}
-	if s.Callbacks.OnRecordingChange != nil {
-		s.Callbacks.OnRecordingChange(v)
+	nowAny := s.recording || s.recordingVoice
+	if nowAny != wasAny && s.Callbacks.OnRecordingChange != nil {
+		s.Callbacks.OnRecordingChange(nowAny)
 	}
 }
 
-func estimateWrappedLines(text string, fontSize float64, availWidth int, maxLines int) int {
-	if strings.TrimSpace(text) == "" || availWidth <= 0 {
-		return 0
+// SetVoiceRecording enters or exits voice hold-shortcut recording mode.
+func (s *SettingsController) SetVoiceRecording(v bool) {
+	if s.recordingVoice == v {
+		return
 	}
-	w := estimateTextWidthDIP(text, fontSize)
-	lines := int(math.Ceil(float64(w) / float64(availWidth)))
-	if lines < 1 {
-		lines = 1
+	wasAny := s.recording || s.recordingVoice
+	s.recordingVoice = v
+	if v {
+		s.recording = false
+		s.closeMenus()
+		s.voiceRecorderHandle.Focus()
 	}
-	if maxLines > 0 && lines > maxLines {
-		lines = maxLines
+	nowAny := s.recording || s.recordingVoice
+	if nowAny != wasAny && s.Callbacks.OnRecordingChange != nil {
+		s.Callbacks.OnRecordingChange(nowAny)
 	}
-	return lines
 }
 
 func headerHeight(isMac bool) int {
@@ -263,7 +300,7 @@ func settingsRowHeight(isMac bool) int {
 	if isMac {
 		return 42 // macOS HIG / System Settings Form(.grouped) single-line row
 	}
-	return 54 // WinUI 3 SettingsCard single-line row
+	return 48 // balanced Win11 settings row
 }
 
 func rowPadX(isMac bool) float32 {
@@ -278,82 +315,6 @@ func cardRadius(isMac bool) float32 {
 		return 12 // macOS HIG Form(.grouped) container radius
 	}
 	return 4 // WinUI 3 ControlCornerRadius (SettingsCard standard 4px)
-}
-
-func (s *SettingsController) DesiredHeight() int {
-	isMac := s.Platform == "darwin"
-	hdrH := headerHeight(isMac)
-	switch s.Page {
-	case PageAbout:
-		if isMac {
-			return 380
-		}
-		return 380
-	case PageRecents:
-		if isMac {
-			return 454
-		}
-		return 500
-	case PageModel:
-		padV := 30          // 10 top + 20 bottom
-		providerSecH := 104 // header (18) + gap (10) + 2 rows of 34px pills with 7px gap
-		sectionGap := 16
-		blockH := 90 // 14 top + 18 label + 8 gap + 34 ctrl + 16 bottom
-		if isMac {
-			padV = 28         // 10 top + 18 bottom
-			providerSecH = 93 // header (18) + gap (8) + 2 rows of 30px pills with 8px gap
-			sectionGap = 16
-			blockH = 82 // 13 top + 17 label + 7 gap + 30 ctrl + 15 bottom
-		}
-		spec := providers.Get(s.Settings.API.ProviderID)
-
-		cardH := blockH + 2 // 模型 block + border
-		if spec.RequiresKey {
-			if isMac {
-				cardH = 2*blockH + 1 + 2 // API 密钥 block + divider + 模型 block + border
-			} else {
-				cardH = 2*(blockH+2) + 4 // WinUI 3: two separate SettingsCards with 4px SettingsCardSpacing
-			}
-			if s.VerifyError != "" {
-				lines := estimateWrappedLines(s.VerifyError, 11.5, 316, 3)
-				cardH += 8 + lines*16
-			}
-		}
-		return hdrH + padV + providerSecH + sectionGap + cardH
-	}
-
-	rowH := settingsRowHeight(isMac)
-
-	shortcutExtraH := 0
-	if !s.ShortcutStatus.Registered && s.ShortcutStatus.Error != "" {
-		lines := estimateWrappedLines(s.ShortcutStatus.Error, 11.0, 380, 2)
-		shortcutExtraH = 10 + lines*15
-	}
-
-	if !isMac {
-		// WinUI 3 Settings: 3 grouped 4px-radius SettingsCards with full-width hairline
-		// dividers and 14px section breaks (5 + 2 + 1):
-		// Card 1 (Polish): 快捷键 / 模型 / 屏幕上下文(2-line) / 保留原剪贴板(2-line) / 最近记录
-		// Card 2 (General): 外观 / 开机启动
-		// Card 3 (About): 关于
-		padV := 24 // 8 top + 16 bottom
-		card1H := 3*rowH + 2*(rowH+4) + 4 + 2 + shortcutExtraH
-		card2H := 2*rowH + 1 + 2
-		card3H := rowH + 2
-		return hdrH + padV + card1H + 14 + card2H + 14 + card3H
-	}
-
-	gap := 14
-	padV := 26 // 8 top + 18 bottom
-	// macOS Form(.grouped) — 3 semantic cards (5 + 3 + 1):
-	// Card 1 (Polish): 快捷键 / 模型 / 屏幕上下文(2-line) / 保留原剪贴板(2-line) / 最近记录
-	card1H := 3*rowH + 2*(rowH+10) + 4 + 2 + shortcutExtraH
-	// Card 2 (General): 外观 / 开机启动 / 辅助功能
-	card2H := 3*rowH + 2 + 2
-	// Card 3 (About): 关于
-	card3H := rowH + 2
-
-	return hdrH + padV + card1H + gap + card2H + gap + card3H
 }
 
 func (s *SettingsController) View(c *ui.Context) {
@@ -375,20 +336,23 @@ func (s *SettingsController) View(c *ui.Context) {
 			} else {
 				s.BackToSettings()
 			}
-		case PageRecents:
-			if s.confirmClearRecents {
-				s.confirmClearRecents = false
-			} else if s.recentsDirect {
-				if s.Callbacks.OnHideWindow != nil {
-					s.Callbacks.OnHideWindow()
+		case PageVoice:
+			if s.VolcKey.FocusWithin(c) {
+				s.ResetVolcKeyEditor()
+				s.VolcKey.VerifyError = ""
+			} else if !s.VolcResourceMenuOpen && !s.MicDeviceMenuOpen {
+				if s.voiceDirect {
+					if s.Callbacks.OnHideWindow != nil {
+						s.Callbacks.OnHideWindow()
+					}
+				} else {
+					s.BackToSettings()
 				}
-			} else {
-				s.BackToSettings()
 			}
 		case PageModel:
-			if s.keyInputHandle.Focused(c) || s.keyBoxHandle.FocusWithin(c) {
+			if s.APIKey.FocusWithin(c) {
 				s.ResetKeyEditor()
-				s.VerifyError = ""
+				s.APIKey.VerifyError = ""
 			} else if !s.ModelMenuOpen {
 				if s.modelDirect {
 					if s.Callbacks.OnHideWindow != nil {
@@ -401,7 +365,9 @@ func (s *SettingsController) View(c *ui.Context) {
 		default:
 			if s.recording {
 				s.SetRecording(false)
-			} else if !s.ShortcutMenuOpen && !s.ProviderMenuOpen && !s.ModelMenuOpen {
+			} else if s.recordingVoice {
+				s.SetVoiceRecording(false)
+			} else if !s.ModelMenuOpen {
 				if s.Callbacks.OnHideWindow != nil {
 					s.Callbacks.OnHideWindow()
 				}
@@ -420,8 +386,8 @@ func (s *SettingsController) View(c *ui.Context) {
 		case PageAbout:
 			s.aboutPage(c, pal)
 			return
-		case PageRecents:
-			s.recentsPage(c, pal)
+		case PageVoice:
+			s.voicePage(c, pal)
 			return
 		case PageModel:
 			s.modelPage(c, pal)
@@ -430,10 +396,10 @@ func (s *SettingsController) View(c *ui.Context) {
 
 		s.titleBar(c, pal)
 
-		padTop := float32(8)
+		padTop := float32(10)
 		padX := float32(20)
-		padBottom := float32(16)
-		cardGap := float32(14)
+		padBottom := float32(18)
+		cardGap := float32(16)
 		if isMac {
 			padTop = 8
 			padX = 18
@@ -448,7 +414,8 @@ func (s *SettingsController) View(c *ui.Context) {
 			ScrollbarStyle(settingsScrollbarStyle(pal)).
 			Children(func() {
 				ui.Column(c).FillWidth().Padding(padTop, padX, padBottom, padX).Gap(cardGap).Children(func() {
-					s.cardPolish(c, pal)
+					s.cardShortcuts(c, pal)
+					s.cardAI(c, pal)
 					s.cardGeneral(c, pal)
 					s.cardAbout(c, pal)
 				})
@@ -638,7 +605,7 @@ func (s *SettingsController) aboutPage(c *ui.Context, pal Palette) {
 		// Grounded footer: quiet neutral hairline version tag + copyright
 		ver := strings.TrimSpace(s.Version)
 		if ver == "" {
-			ver = "1.0.0"
+			ver = defaultAppVersion
 		}
 		var pillBg, pillBorder ui.Color
 		pillBorderW := float32(0.7)
@@ -658,7 +625,7 @@ func (s *SettingsController) aboutPage(c *ui.Context, pal Palette) {
 				Children(func() {
 					ui.Text(c, "v"+ver).Font(pal.MonoFamily).FontSize(11.5).FontWeight(400).TextColor(pal.InkMuted).SingleLine()
 				})
-			ui.Text(c, "© 2026 辞达").FontSize(11.5).FontWeight(400).TextColor(pal.InkMuted).SingleLine()
+			ui.Text(c, "© 2027 辞达").FontSize(11.5).FontWeight(400).TextColor(pal.InkMuted).SingleLine()
 		})
 	})
 }
@@ -711,313 +678,7 @@ func rowLabelWithSub(c *ui.Context, title string, sub string, pal Palette) {
 	}
 	ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
 		ui.Text(c, title).FontSize(titleSize).FontWeight(400).TextColor(pal.InkPrimary).SingleLine()
-		ui.Text(c, sub).FontSize(subSize).FontWeight(400).TextColor(pal.InkMuted).SingleLine()
-	})
-}
-
-func formatRecentTime(tsMillis int64) string {
-	if tsMillis <= 0 {
-		return ""
-	}
-	t := time.UnixMilli(tsMillis).Local()
-	now := time.Now().Local()
-	diff := now.Sub(t)
-	if diff >= 0 && diff < time.Minute {
-		return "刚刚"
-	}
-	if diff >= time.Minute && diff < time.Hour {
-		return fmt.Sprintf("%d 分钟前", int(diff/time.Minute))
-	}
-	if t.Year() == now.Year() && t.YearDay() == now.YearDay() {
-		return t.Format("15:04")
-	}
-	yesterday := now.AddDate(0, 0, -1)
-	if t.Year() == yesterday.Year() && t.YearDay() == yesterday.YearDay() {
-		return "昨天 " + t.Format("15:04")
-	}
-	return t.Format("01-02 15:04")
-}
-
-func formatRecentAppName(raw string) string {
-	name := strings.TrimSpace(raw)
-	if name == "" {
-		return ""
-	}
-	lower := strings.ToLower(strings.TrimSuffix(name, ".exe"))
-	switch lower {
-	case "wechat", "weixin":
-		return "微信"
-	case "wxwork", "wecom":
-		return "企业微信"
-	case "feishu", "lark":
-		return "飞书"
-	case "dingtalk":
-		return "钉钉"
-	case "qq":
-		return "QQ"
-	case "msedge", "edge", "microsoft edge":
-		return "Edge"
-	case "chrome", "google chrome":
-		return "Chrome"
-	case "firefox":
-		return "Firefox"
-	case "safari":
-		return "Safari"
-	case "outlook", "olk":
-		return "Outlook"
-	case "foxmail":
-		return "Foxmail"
-	case "wps", "et", "wpp":
-		return "WPS"
-	case "winword":
-		return "Word"
-	case "excel":
-		return "Excel"
-	case "notepad":
-		return "记事本"
-	case "code":
-		return "VS Code"
-	case "slack":
-		return "Slack"
-	case "teams", "ms-teams":
-		return "Teams"
-	case "telegram":
-		return "Telegram"
-	case "discord":
-		return "Discord"
-	case "notes":
-		return "备忘录"
-	case "mail":
-		return "邮件"
-	case "messages":
-		return "信息"
-	default:
-		return strings.TrimSuffix(name, ".exe")
-	}
-}
-
-func (s *SettingsController) recentsHeader(c *ui.Context, pal Palette) {
-	hasRecents := len(s.Recents) > 0
-	renderClearBtn := func() {
-		if !hasRecents {
-			return
-		}
-		label := "清空"
-		ink := pal.InkSecondary
-		bg := ui.Transparent
-		hoverBg := pal.SubtleHover
-		if s.confirmClearRecents {
-			label = "确认清空"
-			ink = pal.StatusErr
-			bg = pal.StatusErr.Alpha(0.12)
-			hoverBg = pal.StatusErr.Alpha(0.20)
-		}
-		btnH := float32(26)
-		rad := float32(13)
-		if !pal.IsMac {
-			btnH = 26
-			rad = 4
-		}
-		clearBtn := ui.ButtonBase(c.Key("recents-clear")).
-			Height(btnH).Radius(rad).Padding(0, 10).Center().Shrink(0).
-			Background(bg).Cursor(ui.CursorPointer).Label(label)
-		if clearBtn.Hovered() {
-			clearBtn.Background(hoverBg)
-			if !s.confirmClearRecents {
-				ink = pal.InkPrimary
-			}
-		}
-		clearBtn.Children(func() {
-			ui.Text(c, label).FontSize(12).FontWeight(500).TextColor(ink).SingleLine()
-		})
-		if clearBtn.Clicked() {
-			if !s.confirmClearRecents {
-				s.confirmClearRecents = true
-			} else {
-				s.confirmClearRecents = false
-				if s.Callbacks.OnClearRecents != nil {
-					s.Callbacks.OnClearRecents()
-				}
-			}
-		}
-	}
-
-	if pal.IsMac {
-		ui.Box(c).Height(float32(headerHeight(true))).Shrink(0).FillWidth().Children(func() {
-			ui.Box(c).Fill().DragWindow()
-			s.macBackButton(c, pal, "recents-back")
-			if hasRecents {
-				ui.Row(c).Absolute().Right(14).Top(7).AlignItems(ui.Center).Children(renderClearBtn)
-			}
-		})
-		return
-	}
-
-	ui.Row(c).Height(float32(headerHeight(false))).Shrink(0).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(6).Padding(0, 4, 0, 12).Shrink(0).Children(func() {
-			backBtn := ui.ButtonBase(c.Key("recents-back")).
-				Size(32, 32).Radius(4).Center().
-				Cursor(ui.CursorPointer).Label("返回设置")
-			ink := pal.InkSecondary
-			if backBtn.Hovered() {
-				backBtn.Background(pal.SubtleHover)
-				ink = pal.InkPrimary
-			}
-			backBtn.Children(func() {
-				ui.Icon(c, icons.ChevronLeft).Size(14, 14).TextColor(ink)
-			})
-			if backBtn.Clicked() {
-				s.BackToSettings()
-			}
-			ui.Text(c, "最近记录").FontSize(13.5).FontWeight(400).TextColor(pal.InkPrimary).SingleLine()
-		})
-		ui.Box(c).Grow(1).FillHeight().DragWindow()
-		ui.Row(c).AlignItems(ui.Center).Gap(6).Shrink(0).Children(func() {
-			if hasRecents {
-				ui.Box(c).Padding(0, 4, 0, 0).Children(renderClearBtn)
-			}
-			s.winCloseButton(c, pal)
-		})
-	})
-}
-
-func (s *SettingsController) recentsPage(c *ui.Context, pal Palette) {
-	s.recentsHeader(c, pal)
-
-	if len(s.Recents) == 0 {
-		ui.Column(c).Grow(1).MinHeight(0).FillWidth().Padding(0, 28, 24, 28).Center().Gap(6).Children(func() {
-			ui.Text(c, "暂无润色记录").FontSize(14).FontWeight(500).TextColor(pal.InkSecondary).SingleLine()
-			ui.Text(c, "触发润色后，原草稿和结果会保存在这里").FontSize(12).FontWeight(400).TextColor(pal.InkMuted).SingleLine()
-		})
-		return
-	}
-
-	padTop := float32(8)
-	padX := float32(20)
-	padBottom := float32(16)
-	cardGap := float32(8)
-	if pal.IsMac {
-		padX = 18
-		cardGap = 10
-	}
-
-	ui.Scroll(c.Key("recents-scroll")).
-		TrackScroll(&s.recentsScroll).
-		Grow(1).MinHeight(0).FillWidth().
-		ScrollbarInsets(padTop, 1.5, padBottom, 0).
-		ScrollbarStyle(settingsScrollbarStyle(pal)).
-		Children(func() {
-			ui.Column(c).FillWidth().Padding(padTop, padX, padBottom, padX).Gap(cardGap).Children(func() {
-				for idx, rec := range s.Recents {
-					r := rec
-					recID := r.ID
-					if recID == "" {
-						recID = fmt.Sprintf("idx-%d", idx)
-					}
-					s.recentCard(c, pal, recID, r)
-				}
-			})
-		})
-}
-
-func (s *SettingsController) recentCard(c *ui.Context, pal Palette, recID string, rec store.RecentRecord) {
-	padX := float32(14)
-	polishedSize := float32(13.5)
-	origSize := float32(12)
-	btnRad := float32(4)
-	if pal.IsMac {
-		polishedSize = 13
-		origSize = 11.5
-		btnRad = 5
-	}
-
-	// Whisper-light top strip tint stays visibly brighter than the outer window shell
-	// (#f3f3f3 / #202020) so it never visually merges with the window background.
-	var topBandBg ui.Color
-	if pal.Dark {
-		topBandBg = ui.RGBA(255, 255, 255, 0.025)
-	} else {
-		topBandBg = ui.RGBA(0, 0, 0, 0.015)
-	}
-	metaInk := pal.InkMuted.Alpha(0.75)
-
-	metaParts := make([]string, 0, 2)
-	if app := formatRecentAppName(rec.TargetApp); app != "" {
-		metaParts = append(metaParts, app)
-	}
-	if ts := formatRecentTime(rec.Timestamp); ts != "" {
-		metaParts = append(metaParts, ts)
-	}
-	metaText := strings.Join(metaParts, " · ")
-
-	card := cardBox(c.Key("rc-card-"+recID), pal).FillWidth().Clip()
-	cardHovered := card.Hovered()
-
-	renderGhostCopyBtn := func(keySuffix string, label string, copyText string, primary bool) {
-		copyKey := recID + ":" + keySuffix
-		copied := s.CopiedRecentKey == copyKey
-		text := label
-		ink := pal.InkMuted.Alpha(0.68)
-		if primary {
-			ink = pal.InkMuted.Alpha(0.90)
-		}
-		if cardHovered {
-			ink = pal.InkMuted
-			if primary {
-				ink = pal.InkSecondary
-			}
-		}
-		bg := ui.Transparent
-		if copied {
-			text = "已复制"
-			ink = pal.StatusOk
-			bg = pal.StatusOkBg
-		}
-		btn := ui.ButtonBase(c.Key("rc-"+copyKey)).
-			Height(22).Radius(btnRad).Padding(0, 7).Center().Shrink(0).
-			Background(bg).Cursor(ui.CursorPointer).Label(label)
-		if btn.Hovered() && !copied {
-			btn.Background(pal.SubtleHover)
-			ink = pal.InkPrimary
-		}
-		btn.Children(func() {
-			ui.Text(c, text).FontSize(11).FontWeight(500).TextColor(ink).SingleLine()
-		})
-		if btn.Clicked() {
-			s.confirmClearRecents = false
-			s.CopiedRecentKey = copyKey
-			if s.Callbacks.OnCopyRecent != nil {
-				s.Callbacks.OnCopyRecent(copyKey, copyText)
-			}
-		}
-	}
-
-	orig := strings.TrimSpace(rec.OriginalText)
-	card.Children(func() {
-		// Upper whisper-tinted strip: original draft on left + friendly source/time on right.
-		if orig != "" || metaText != "" {
-			ui.Row(c).FillWidth().Padding(8, padX, 8, padX).Gap(10).AlignItems(ui.Start).Justify(ui.SpaceBetween).
-				Background(topBandBg).Children(func() {
-				if orig != "" {
-					ui.Text(c, orig).FontSize(origSize).FontWeight(400).LineHeight(1.4).TextColor(pal.InkMuted).Grow(1).MinWidth(0)
-				} else {
-					ui.Box(c).Grow(1)
-				}
-				if metaText != "" {
-					ui.Text(c, metaText).FontSize(11).FontWeight(400).TextColor(metaInk).SingleLine().Shrink(0)
-				}
-			})
-			ui.Box(c).Height(1).FillWidth().Background(pal.Divider)
-		}
-
-		// Lower pure card surface: polished hero text on left + quiet copy actions on right.
-		ui.Row(c).FillWidth().Padding(10, padX, 10, padX).Gap(10).AlignItems(ui.End).Justify(ui.SpaceBetween).Children(func() {
-			ui.Text(c, rec.PolishedText).FontSize(polishedSize).FontWeight(400).LineHeight(1.48).TextColor(pal.InkPrimary).Grow(1).MinWidth(0)
-			ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
-				renderGhostCopyBtn("original", "复制原文", rec.OriginalText, false)
-				renderGhostCopyBtn("polished", "复制结果", rec.PolishedText, true)
-			})
-		})
+		ui.Text(c, sub).FontSize(subSize).FontWeight(400).TextColor(pal.InkMuted).MaxLines(2)
 	})
 }
 
@@ -1062,62 +723,79 @@ func applyWin11ControlBorder(el ui.Element, pal Palette, focused bool, hasErr bo
 
 // ==================== Card 1: 快捷键 ====================
 
-func (s *SettingsController) cardPolish(c *ui.Context, pal Palette) {
+func (s *SettingsController) cardShortcuts(c *ui.Context, pal Palette) {
 	cardBox(c, pal).Children(func() {
 		s.shortcutRowContent(c, pal)
 		rowDivider(c, pal)
-		s.modelNavRow(c, pal, false)
+		s.voiceShortcutRowContent(c, pal)
+	})
+}
+
+// ==================== Card 2: AI ====================
+
+func (s *SettingsController) cardAI(c *ui.Context, pal Palette) {
+	cardBox(c, pal).Children(func() {
+		s.modelNavRow(c, pal)
+		rowDivider(c, pal)
+		s.voiceNavRow(c, pal)
 		rowDivider(c, pal)
 		s.screenContextRow(c, pal)
-		rowDivider(c, pal)
-		s.clipboardRow(c, pal)
-		rowDivider(c, pal)
-		s.recentsNavRow(c, pal, false)
 	})
+}
+
+func (s *SettingsController) shortcutFieldButton(
+	c *ui.Context,
+	key string,
+	display string,
+	empty bool,
+	warnDot bool,
+	pal Palette,
+) bool {
+	btn := ui.ButtonBase(c.Key(key)).
+		AlignItems(ui.Center).Justify(ui.End).Gap(6).Shrink(0).
+		Cursor(ui.CursorPointer).
+		Label(display).
+		Tooltip("点击修改快捷键")
+
+	bg := pal.ControlBg
+	if btn.Hovered() {
+		bg = pal.ControlHover
+	}
+	btn.Background(bg)
+
+	fontSize := float32(13)
+	if pal.IsMac {
+		btn.Height(28).MaxWidth(220).Radius(8).Padding(0, 10).Border(0.6, pal.ControlBorder)
+	} else {
+		btn.Height(30).MaxWidth(220).Radius(4).Padding(0, 11)
+		applyWin11ControlBorder(btn, pal, false, warnDot)
+	}
+
+	textInk := pal.InkPrimary
+	if empty {
+		textInk = pal.InkMuted
+	}
+	btn.Children(func() {
+		if warnDot {
+			ui.Box(c).Size(6, 6).Radius(3).Background(pal.StatusWarnDot).Shrink(0)
+		}
+		ui.Text(c, display).FontSize(fontSize).FontWeight(400).TextColor(textInk).SingleLine()
+	})
+	return btn.Clicked()
 }
 
 func (s *SettingsController) shortcutRowContent(c *ui.Context, pal Palette) {
 	settingsRow(c, pal).Children(func() {
-		rowLabel(c, "快捷键", pal)
+		rowLabel(c, "润色快捷键", pal)
 
 		if s.recording {
 			s.shortcutRecorder(c, pal)
 		} else {
-			presets := shortcut.RecommendedForPlatform(s.Platform)
-			opts := make([]selectOption, 0, len(presets)+2)
-			hasCurrent := false
-			for _, acc := range presets {
-				if acc == s.Settings.Shortcut {
-					hasCurrent = true
-				}
-			}
-			if s.Settings.Shortcut != "" && !hasCurrent {
-				opts = append(opts, selectOption{
-					Value: s.Settings.Shortcut,
-					Label: shortcut.FormatDisplay(s.Settings.Shortcut, s.Platform),
-				})
-			}
-			for _, acc := range presets {
-				opts = append(opts, selectOption{
-					Value: acc,
-					Label: shortcut.FormatDisplay(acc, s.Platform),
-				})
-			}
-			opts = append(opts, selectOption{
-				Value:         customShortcutSentinel,
-				Label:         "自定义按键…",
-				DividerBefore: true,
-			})
-
-			display := shortcut.FormatDisplay(s.Settings.Shortcut, s.Platform)
+			acc := strings.TrimSpace(s.Settings.Shortcut)
+			display := shortcut.FormatDisplay(acc, s.Platform)
 			warnDot := !s.ShortcutStatus.Registered
-			chosen := s.Settings.Shortcut
-			if s.nativeSelect(c, "shortcut-select", &chosen, &s.ShortcutMenuOpen, display, opts, pal, warnDot, false, nil) {
-				if chosen == customShortcutSentinel {
-					s.SetRecording(true)
-				} else if chosen != s.Settings.Shortcut && s.Callbacks.OnShortcutChange != nil {
-					s.Callbacks.OnShortcutChange(chosen)
-				}
+			if s.shortcutFieldButton(c, "shortcut-trigger", display, acc == "", warnDot, pal) {
+				s.SetRecording(true)
 			}
 		}
 	})
@@ -1131,18 +809,18 @@ func (s *SettingsController) shortcutRowContent(c *ui.Context, pal Palette) {
 }
 
 func (s *SettingsController) shortcutRecorder(c *ui.Context, pal Palette) {
-	w := float32(200)
-	h := float32(32)
+	h := float32(30)
 	rad := float32(4)
+	padX := float32(11)
 	if pal.IsMac {
-		w = 180
 		h = 28
 		rad = 8
+		padX = 10
 	}
 	rec := ui.Row(c.Key("shortcut-recorder")).
 		Bind(&s.recorderHandle).
-		Width(w).Height(h).Radius(rad).
-		Center().
+		Height(h).MaxWidth(220).Padding(0, padX).Radius(rad).
+		AlignItems(ui.Center).Justify(ui.End).Shrink(0).
 		Background(pal.AccentSoft).
 		Border(0.85, pal.Accent).
 		Shadow(0, 0, 0, 1.5, pal.AccentRing).
@@ -1197,7 +875,7 @@ func (s *SettingsController) shortcutRecorder(c *ui.Context, pal Palette) {
 		})
 
 	rec.Children(func() {
-		cjkEllipsisText(c, "按键录入中…", pal).FontSize(13).FontWeight(400).TextColor(pal.AccentInkSoft).SingleLine()
+		cjkEllipsisText(c, "按键录入中…").FontSize(13).FontWeight(400).TextColor(pal.AccentInkSoft).SingleLine()
 	})
 	if rec.FocusLeft() {
 		s.SetRecording(false)
@@ -1217,6 +895,21 @@ func codeToDoubleTapKey(code ui.KeyCode) doubletap.Key {
 	default:
 		return ""
 	}
+}
+
+func inputEventToHoldKey(ev ui.InputEvent) doubletap.Key {
+	if mk := codeToDoubleTapKey(ev.Code); mk != "" {
+		return mk
+	}
+	if ev.Key >= ui.KeyF1 && ev.Key <= ui.KeyF12 {
+		fKeys := [...]doubletap.Key{
+			doubletap.KeyF1, doubletap.KeyF2, doubletap.KeyF3, doubletap.KeyF4,
+			doubletap.KeyF5, doubletap.KeyF6, doubletap.KeyF7, doubletap.KeyF8,
+			doubletap.KeyF9, doubletap.KeyF10, doubletap.KeyF11, doubletap.KeyF12,
+		}
+		return fKeys[ev.Key-ui.KeyF1]
+	}
+	return ""
 }
 
 func inputEventToAccelerator(ev ui.InputEvent, platform string) string {
@@ -1299,7 +992,7 @@ func uiKeyToName(k ui.Key) string {
 
 // ==================== Card 2 (Main Page): 模型摘要入口 ====================
 
-func (s *SettingsController) modelNavRow(c *ui.Context, pal Palette, standalone bool) {
+func (s *SettingsController) modelNavRow(c *ui.Context, pal Palette) {
 	spec := providers.Get(s.Settings.API.ProviderID)
 
 	models := s.availableModels(spec)
@@ -1341,17 +1034,14 @@ func (s *SettingsController) modelNavRow(c *ui.Context, pal Palette, standalone 
 	navRow := ui.ButtonBase(c.Key("nav-model")).
 		FillWidth().MinHeight(float32(settingsRowHeight(pal.IsMac))).Padding(0, rowPadX(pal.IsMac)).Gap(12).
 		AlignItems(ui.Center).Justify(ui.SpaceBetween).
-		Cursor(ui.CursorPointer).Label("模型")
-	if standalone {
-		navRow.Radius(cardRadius(pal.IsMac))
-	}
+		Cursor(ui.CursorPointer).Label("润色模型")
 	chevInk := pal.InkMuted
 	if navRow.Hovered() {
 		navRow.Background(pal.SubtleHover)
 		chevInk = pal.InkSecondary
 	}
 	navRow.Children(func() {
-		rowLabel(c, "模型", pal)
+		rowLabel(c, "润色模型", pal)
 		summaryIconSize := float32(14.5)
 		if pal.IsMac {
 			summaryIconSize = 13.5
@@ -1368,7 +1058,7 @@ func (s *SettingsController) modelNavRow(c *ui.Context, pal Palette, standalone 
 			}
 			ui.Row(c).Gap(5.5).AlignItems(ui.Center).Shrink(1).MinWidth(0).Children(func() {
 				ui.Icon(c, icons.Provider(spec.ID)).Size(summaryIconSize, summaryIconSize).TextColor(iconInk).Shrink(0)
-				cjkEllipsisText(c, summaryText, pal).FontSize(summaryFontSize).FontWeight(400).TextColor(summaryColor).SingleLine().Shrink(1).MinWidth(0)
+				cjkEllipsisText(c, summaryText).FontSize(summaryFontSize).FontWeight(400).TextColor(summaryColor).SingleLine().Shrink(1).MinWidth(0)
 			})
 			ui.Icon(c, icons.ChevronRight).Size(13, 13).TextColor(chevInk).Shrink(0)
 		})
@@ -1379,8 +1069,8 @@ func (s *SettingsController) modelNavRow(c *ui.Context, pal Palette, standalone 
 }
 
 func (s *SettingsController) screenContextRow(c *ui.Context, pal Palette) {
-	extraH := 4
-	padV := float32(8)
+	extraH := 10
+	padV := float32(9)
 	if pal.IsMac {
 		extraH = 10
 		padV = 7
@@ -1392,7 +1082,7 @@ func (s *SettingsController) screenContextRow(c *ui.Context, pal Palette) {
 		AlignItems(ui.Center).
 		Justify(ui.SpaceBetween).
 		Children(func() {
-			rowLabelWithSub(c, "屏幕上下文", "读取当前窗口上文辅助润色，仅本地识别", pal)
+			rowLabelWithSub(c, "读取当前窗口文字", "开启后会一并发给 AI，帮助理解语境", pal)
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
 				if pal.IsMac && s.Settings.ScreenContext && !s.ScreenCaptureGranted {
 					btn := ui.ButtonBase(c.Key("mac-screen-cap")).
@@ -1406,7 +1096,7 @@ func (s *SettingsController) screenContextRow(c *ui.Context, pal Palette) {
 					}
 				}
 				val := s.Settings.ScreenContext
-				if platformSwitch(c, "sw-screen-context", &val, "屏幕上下文", pal) {
+				if platformSwitch(c, "sw-screen-context", &val, "读取当前窗口文字", pal) {
 					if s.Callbacks.OnScreenContextChange != nil {
 						s.Callbacks.OnScreenContextChange(val)
 					}
@@ -1415,70 +1105,10 @@ func (s *SettingsController) screenContextRow(c *ui.Context, pal Palette) {
 		})
 }
 
-func (s *SettingsController) clipboardRow(c *ui.Context, pal Palette) {
-	extraH := 4
-	padV := float32(8)
-	if pal.IsMac {
-		extraH = 10
-		padV = 7
-	}
-	ui.Row(c).
-		MinHeight(float32(settingsRowHeight(pal.IsMac)+extraH)).
-		Padding(padV, rowPadX(pal.IsMac)).
-		Gap(12).
-		AlignItems(ui.Center).
-		Justify(ui.SpaceBetween).
-		Children(func() {
-			rowLabelWithSub(c, "保留原剪贴板", "润色完成后还原你之前复制的内容", pal)
-			val := s.Settings.RestoreClipboardAfterPaste
-			if platformSwitch(c, "sw-clipboard", &val, "保留原剪贴板", pal) {
-				if s.Callbacks.OnRestoreClipChange != nil {
-					s.Callbacks.OnRestoreClipChange(val)
-				}
-			}
-		})
-}
-
-func (s *SettingsController) recentsNavRow(c *ui.Context, pal Palette, standalone bool) {
-	countSize := float32(12.5)
-	if pal.IsMac {
-		countSize = 12
-	}
-	recentsRow := ui.ButtonBase(c.Key("nav-recents")).
-		FillWidth().MinHeight(float32(settingsRowHeight(pal.IsMac))).Padding(0, rowPadX(pal.IsMac)).Gap(12).
-		AlignItems(ui.Center).Justify(ui.SpaceBetween).
-		Cursor(ui.CursorPointer).Label("最近记录")
-	if standalone {
-		recentsRow.Radius(cardRadius(pal.IsMac))
-	} else {
-		bottomRad := cardRadius(pal.IsMac)
-		recentsRow.Radius(0, 0, bottomRad, bottomRad)
-	}
-	chevInk := pal.InkMuted
-	if recentsRow.Hovered() {
-		recentsRow.Background(pal.SubtleHover)
-		chevInk = pal.InkSecondary
-	}
-	recentsRow.Children(func() {
-		rowLabel(c, "最近记录", pal)
-		ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-			countText := "暂无"
-			if n := len(s.Recents); n > 0 {
-				countText = fmt.Sprintf("%d 条", n)
-			}
-			ui.Text(c, countText).FontSize(countSize).FontWeight(400).TextColor(pal.InkMuted).SingleLine()
-			ui.Icon(c, icons.ChevronRight).Size(13, 13).TextColor(chevInk).Shrink(0)
-		})
-	})
-	if recentsRow.Clicked() {
-		s.OpenRecents(false)
-	}
-}
-
 // ==================== Sub-page: 模型（服务商 / API 密钥 / 模型） ====================
 
 func (s *SettingsController) modelPage(c *ui.Context, pal Palette) {
-	s.subPageHeader(c, pal, "模型", "model-back")
+	s.subPageHeader(c, pal, "润色模型", "model-back")
 
 	spec := providers.Get(s.Settings.API.ProviderID)
 	padTop := float32(10)
@@ -1771,7 +1401,7 @@ func (s *SettingsController) modelBlock(c *ui.Context, pal Palette, spec provide
 			}
 			row.Children(func() {
 				drawSizedSpinner(c, "model-spinner", 12, pal.InkMuted)
-				cjkEllipsisText(c, "获取中…", pal).FontSize(ctrlFont).FontWeight(400).TextColor(pal.InkMuted).SingleLine()
+				cjkEllipsisText(c, "获取中…").FontSize(ctrlFont).FontWeight(400).TextColor(pal.InkMuted).SingleLine()
 			})
 			return
 		}
@@ -1847,241 +1477,43 @@ func (s *SettingsController) modelBlock(c *ui.Context, pal Palette, spec provide
 }
 
 func (s *SettingsController) apiKeyBlock(c *ui.Context, pal Palette) {
-	padTop, padX, padBot, gap := float32(14), float32(16), float32(16), float32(8)
-	labelSize := float32(13)
-	if pal.IsMac {
-		padTop, padX, padBot, gap = 13, 16, 15, 7
-		labelSize = 12.5
-	}
-
-	ui.Column(c).FillWidth().Padding(padTop, padX, padBot, padX).Gap(gap).Children(func() {
-		// Line 1: API 密钥 label + inline feedback right beside it (zero height jump)
-		ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().MinWidth(0).Children(func() {
-			ui.Text(c, "API 密钥").FontSize(labelSize).FontWeight(500).TextColor(pal.InkSecondary).SingleLine().Shrink(0)
-			if s.VerifyError == "" && s.Notice != nil {
-				tone := pal.InkMuted
-				if s.Notice.IsError {
-					tone = pal.StatusErr
-				}
-				ui.Row(c).Gap(5).AlignItems(ui.Center).MinWidth(0).Children(func() {
-					ui.Text(c, s.Notice.Text).FontSize(11.5).FontWeight(400).TextColor(tone).SingleLine()
-					if s.Notice.CanUndoKey {
-						ui.Text(c, "·").FontSize(11.5).TextColor(pal.InkMuted).SingleLine().Shrink(0)
-						undo := ui.ButtonBase(c.Key("undo-clear-key")).KeepFocus().Cursor(ui.CursorPointer).Shrink(0).Label("撤销")
-						undo.Children(func() {
-							ui.Row(c).Gap(3).AlignItems(ui.Center).Children(func() {
-								ui.Icon(c, icons.Undo).Size(10.5, 10.5).TextColor(pal.AccentInkSoft)
-								t := ui.Text(c, "撤销").FontSize(11.5).TextColor(pal.AccentInkSoft).SingleLine()
-								if undo.Hovered() {
-									t.Underline()
-								}
-							})
-						})
-						if undo.Clicked() && s.Callbacks.OnUndoClearAPIKey != nil {
-							s.Callbacks.OnUndoClearAPIKey()
-						}
-					}
-				})
+	pid := s.Settings.API.ProviderID
+	model := s.Settings.API.Model
+	s.APIKey.Render(c, pal, keyEditorSpec{
+		Title:              "API 密钥",
+		BoxKey:             "key-box",
+		InputKeyPrefix:     "key-inp-" + string(pid),
+		InputLabel:         "密钥",
+		DefaultPlaceholder: "sk-...",
+		ClearKey:           "clear-key",
+		ClearLabel:         "清除密钥",
+		EyeKey:             "toggle-eye",
+		SpinnerKey:         "key-spinner",
+		ForceSaveKey:       "force-save",
+		UndoKey:            "undo-clear-key",
+		HasSavedKey:        s.Settings.API.HasAPIKey,
+		SavedHint:          s.Settings.API.APIKeyHint,
+		OnCommit: func(rawKey string, skipVerify bool) {
+			if s.Callbacks.OnCommitAPIKey != nil {
+				s.Callbacks.OnCommitAPIKey(pid, model, rawKey, skipVerify)
 			}
-		})
-
-		// Line 2: Full-width key input box (34px Win11 / 30px rounded-rect macOS, matching model selector)
-		focused := s.keyInputHandle.Focused(c) || s.keyBoxHandle.FocusWithin(c)
-		hasErr := s.VerifyError != ""
-		placeholder := "sk-..."
-		if s.Settings.API.HasAPIKey && s.Settings.API.APIKeyHint != "" {
-			placeholder = s.Settings.API.APIKeyHint
-		}
-
-		var box ui.Element
-		if pal.IsMac {
-			bg := pal.ControlBg
-			if focused {
-				if pal.Dark {
-					bg = ui.RGBA(255, 255, 255, 0.11)
-				} else {
-					bg = pal.ActiveSegBg
-				}
+		},
+		OnClear: func() {
+			if s.Callbacks.OnClearAPIKey != nil {
+				s.Callbacks.OnClearAPIKey(pid)
 			}
-			box = ui.Row(c.Key("key-box")).
-				Bind(&s.keyBoxHandle).
-				FillWidth().Height(30).Radius(8).
-				Padding(0, 7, 0, 11).Gap(4).AlignItems(ui.Center).Shrink(0).
-				Background(bg)
-			if hasErr {
-				box.Border(1.2, pal.StatusErr)
-			} else if focused {
-				box.Border(0.6, pal.Accent).Shadow(0, 0, 0, 2, pal.AccentRing)
-			} else {
-				box.Border(0.6, pal.ControlBorder)
+		},
+		OnUndoClear: s.Callbacks.OnUndoClearAPIKey,
+		OnReveal: func() string {
+			if s.Callbacks.OnRevealAPIKey != nil {
+				return s.Callbacks.OnRevealAPIKey(pid)
 			}
-		} else {
-			bg := pal.ControlBg
-			if focused {
-				bg = pal.ControlHover
-			}
-			box = ui.Row(c.Key("key-box")).
-				Bind(&s.keyBoxHandle).
-				FillWidth().Height(34).Radius(4).
-				Padding(0, 7, 0, 12).Gap(4).AlignItems(ui.Center).Shrink(0).
-				Background(bg)
-			applyWin11ControlBorder(box, pal, focused, hasErr)
-		}
-
-		box.Children(func() {
-			inp := ui.TextInputBase(c.Key(fmt.Sprintf("key-inp-%s-%d", s.Settings.API.ProviderID, s.keySession)), &s.KeyDraft).
-				Bind(&s.keyInputHandle).
-				Grow(1).MinWidth(0).
-				Font(pal.MonoFamily).FontSize(12.5).FontWeight(400).
-				TextColor(pal.InkPrimary).
-				Placeholder(placeholder).
-				PlaceholderColor(pal.InkMuted).
-				Disabled(s.VerifyingKey).
-				Label("密钥")
-			if s.pendingFocusKey {
-				inp.Focus()
-				s.pendingFocusKey = false
-			}
-			if !s.KeyVisible {
-				inp.Password()
-			}
-			if inp.Changed() {
-				s.KeyDirty = true
-				s.VerifyError = ""
-			}
-			if inp.Submitted() {
-				if (s.KeyDirty || s.HasRevealed) && !s.VerifyingKey {
-					s.submitKey(false)
-				}
-			}
-
-			// Right inline icon controls: KeepFocus prevents PointerDown from stealing focus
-			// away from the input before Clicked() fires on MouseUp.
-			inlineBtnRad := float32(4)
-			if pal.IsMac {
-				inlineBtnRad = 11
-			}
-			ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).KeepFocus().Children(func() {
-				if focused && s.Settings.API.HasAPIKey && !s.KeyDirty && !s.VerifyingKey {
-					clr := ui.ButtonBase(c.Key("clear-key")).
-						KeepFocus().
-						Size(22, 22).Radius(inlineBtnRad).Center().
-						Cursor(ui.CursorPointer).Label("清除密钥").Tooltip("清除密钥")
-					ink := pal.InkMuted
-					if clr.Hovered() {
-						ink = pal.InkPrimary
-					}
-					clr.Children(func() {
-						ui.Icon(c, icons.Close).Size(10, 10).TextColor(ink)
-					})
-					if clr.Clicked() && s.Callbacks.OnClearAPIKey != nil {
-						s.Callbacks.OnClearAPIKey(s.Settings.API.ProviderID)
-					}
-				}
-
-				switch {
-				case s.VerifyingKey:
-					ui.Box(c).Size(22, 22).Center().Children(func() {
-						drawSizedSpinner(c, "key-spinner", 13.5, pal.InkMuted)
-					})
-				case s.JustSavedKey:
-					ui.Box(c).Size(22, 22).Center().Children(func() {
-						ui.Icon(c, icons.Check).Size(13, 13).TextColor(pal.InkSecondary)
-					})
-				default:
-					eyeLabel := "显示密钥"
-					eyeSVG := icons.Eye
-					if s.KeyVisible {
-						eyeLabel = "隐藏密钥"
-						eyeSVG = icons.EyeOff
-					}
-					eye := ui.ButtonBase(c.Key("toggle-eye")).
-						KeepFocus().
-						Size(22, 22).Radius(inlineBtnRad).Center().
-						Cursor(ui.CursorPointer).Label(eyeLabel).Tooltip(eyeLabel)
-					ink := pal.InkMuted
-					if eye.Hovered() {
-						ink = pal.InkPrimary
-					}
-					eye.Children(func() {
-						ui.Icon(c, eyeSVG).Size(13.5, 13.5).TextColor(ink)
-					})
-					if eye.Clicked() {
-						s.toggleEye()
-					}
-				}
-			})
-		})
-
-		// Commit or hide revealed key only when focus genuinely leaves the entire key-box.
-		if box.FocusLeft() && !s.VerifyingKey {
-			if s.KeyDirty && s.VerifyError == "" {
-				s.submitKey(false)
-			} else if !s.KeyDirty && s.HasRevealed {
-				s.ResetKeyEditor()
-			}
-		}
-
-		// Optional Line 3: VerifyError + 仍要保存 tucked directly beneath the key input.
-		if s.VerifyError != "" {
-			ui.Row(c).Padding(2, 0, 0, 0).Gap(8).AlignItems(ui.Start).FillWidth().Children(func() {
-				ui.Text(c, s.VerifyError).FontSize(11.5).TextColor(pal.StatusErr).Grow(1).MinWidth(0).MaxLines(3)
-				forceBtn := ui.ButtonBase(c.Key("force-save")).KeepFocus().Cursor(ui.CursorPointer).Shrink(0).Label("仍要保存")
-				forceBtn.Children(func() {
-					ui.Text(c, "仍要保存").FontSize(11.5).TextColor(pal.StatusErr).Underline().SingleLine()
-				})
-				if forceBtn.Clicked() && s.Callbacks.OnCommitAPIKey != nil {
-					s.Callbacks.OnCommitAPIKey(s.Settings.API.ProviderID, s.Settings.API.Model, strings.TrimSpace(s.KeyDraft), true)
-				}
-			})
-		}
+			return ""
+		},
 	})
 }
 
-func (s *SettingsController) submitKey(skipVerify bool) {
-	trimmed := strings.TrimSpace(s.KeyDraft)
-	if trimmed == "" {
-		if s.Settings.API.HasAPIKey && s.HasRevealed && s.Callbacks.OnClearAPIKey != nil {
-			s.Callbacks.OnClearAPIKey(s.Settings.API.ProviderID)
-		} else {
-			s.ResetKeyEditor()
-		}
-		return
-	}
-	if s.HasRevealed && trimmed == s.RevealedSavedKey {
-		s.ResetKeyEditor()
-		s.VerifyError = ""
-		return
-	}
-	if s.Callbacks.OnCommitAPIKey != nil {
-		s.Callbacks.OnCommitAPIKey(s.Settings.API.ProviderID, s.Settings.API.Model, trimmed, skipVerify)
-	}
-}
-
-func (s *SettingsController) toggleEye() {
-	if s.KeyDirty {
-		s.KeyVisible = !s.KeyVisible
-		return
-	}
-	if s.Settings.API.HasAPIKey {
-		if s.KeyVisible && s.HasRevealed {
-			s.ResetKeyEditor()
-		} else if s.Callbacks.OnRevealAPIKey != nil {
-			if plain := s.Callbacks.OnRevealAPIKey(s.Settings.API.ProviderID); plain != "" {
-				s.RevealedSavedKey = plain
-				s.HasRevealed = true
-				s.KeyDraft = plain
-				s.KeyVisible = true
-				s.keySession++
-				s.pendingFocusKey = true
-			}
-		}
-		return
-	}
-	s.KeyVisible = !s.KeyVisible
-}
-
-// ==================== Card 2: 通用（外观 / 开机启动 / macOS 辅助功能） ====================
+// ==================== Card 3: 通用（外观 / 开机启动 / macOS 辅助功能） ====================
 
 func (s *SettingsController) cardGeneral(c *ui.Context, pal Palette) {
 	cardBox(c, pal).Children(func() {
@@ -2131,7 +1563,7 @@ func (s *SettingsController) cardGeneral(c *ui.Context, pal Palette) {
 	})
 }
 
-// ==================== Card 3: 关于 ====================
+// ==================== Card 4: 关于 ====================
 
 func (s *SettingsController) cardAbout(c *ui.Context, pal Palette) {
 	cardRad := cardRadius(pal.IsMac)
@@ -2169,8 +1601,8 @@ func (s *SettingsController) themeSegmented(c *ui.Context, pal Palette) {
 
 	outerRad := float32(6)
 	outerPad := float32(2)
-	btnW := float32(36)
-	btnH := float32(28)
+	btnW := float32(34)
+	btnH := float32(26)
 	btnRad := float32(4)
 	trackBorderW := float32(0.75)
 	if pal.IsMac {
@@ -2386,7 +1818,7 @@ func (s *SettingsController) nativeSelect(
 								ui.Icon(c, icons.CheckSm).Size(11, 11).TextColor(textInk)
 							}
 						})
-						cjkEllipsisText(c, opt.Label, pal).FontSize(13).FontWeight(400).TextColor(textInk).SingleLine()
+						cjkEllipsisText(c, opt.Label).FontSize(13).FontWeight(400).TextColor(textInk).SingleLine()
 					})
 				} else {
 					item := sel.Item(opt.Value).
@@ -2401,7 +1833,7 @@ func (s *SettingsController) nativeSelect(
 						if isSelected {
 							ui.Box(c).Absolute().Left(2).Top(8).Bottom(8).Width(3).Radius(1.5).Background(pal.Accent)
 						}
-						cjkEllipsisText(c, opt.Label, pal).FontSize(13).FontWeight(400).TextColor(pal.InkPrimary).SingleLine()
+						cjkEllipsisText(c, opt.Label).FontSize(13).FontWeight(400).TextColor(pal.InkPrimary).SingleLine()
 					})
 				}
 			}

@@ -3,21 +3,90 @@ package shortcut
 import (
 	"strings"
 
-	"hone/internal/doubletap"
+	"reword/internal/doubletap"
 )
 
-func DefaultForPlatform(platform string) string {
-	if platform == "darwin" {
-		return "double:alt"
-	}
-	return "double:ctrl"
+func DefaultForPlatform(_ string) string {
+	return "double:alt"
 }
 
-func RecommendedForPlatform(platform string) []string {
-	if platform == "darwin" {
-		return []string{"double:alt", "double:ctrl"}
+func DefaultVoiceForPlatform(_ string) string {
+	return "hold:alt"
+}
+
+// Normalize collapses side-specific modifier keys (e.g. lctrl/rctrl/lalt/ralt)
+// into generic keys for double-tap and hold shortcuts.
+func Normalize(accelerator string) string {
+	acc := strings.TrimSpace(accelerator)
+	if acc == "" {
+		return ""
 	}
-	return []string{"double:ctrl", "double:alt"}
+	if dk, ok := doubletap.Parse(acc); ok {
+		return doubletap.Make(doubletap.NormalizeGeneric(dk))
+	}
+	if hk, ok := doubletap.ParseHold(acc); ok {
+		return doubletap.MakeHold(doubletap.NormalizeGeneric(hk))
+	}
+	return acc
+}
+
+func formatKeyName(dk doubletap.Key, platform string) string {
+	if platform == "darwin" {
+		switch dk {
+		case doubletap.KeyCtrl:
+			return "⌃"
+		case doubletap.KeyLCtrl:
+			return "左 ⌃"
+		case doubletap.KeyRCtrl:
+			return "右 ⌃"
+		case doubletap.KeyAlt:
+			return "⌥"
+		case doubletap.KeyLAlt:
+			return "左 ⌥"
+		case doubletap.KeyRAlt:
+			return "右 ⌥"
+		case doubletap.KeyShift:
+			return "⇧"
+		case doubletap.KeyLShift:
+			return "左 ⇧"
+		case doubletap.KeyRShift:
+			return "右 ⇧"
+		case doubletap.KeyMeta:
+			return "⌘"
+		case doubletap.KeyLMeta:
+			return "左 ⌘"
+		case doubletap.KeyRMeta:
+			return "右 ⌘"
+		}
+	} else {
+		switch dk {
+		case doubletap.KeyCtrl:
+			return "Ctrl"
+		case doubletap.KeyLCtrl:
+			return "左 Ctrl"
+		case doubletap.KeyRCtrl:
+			return "右 Ctrl"
+		case doubletap.KeyAlt:
+			return "Alt"
+		case doubletap.KeyLAlt:
+			return "左 Alt"
+		case doubletap.KeyRAlt:
+			return "右 Alt"
+		case doubletap.KeyShift:
+			return "Shift"
+		case doubletap.KeyLShift:
+			return "左 Shift"
+		case doubletap.KeyRShift:
+			return "右 Shift"
+		case doubletap.KeyMeta:
+			return "Win"
+		case doubletap.KeyLMeta:
+			return "左 Win"
+		case doubletap.KeyRMeta:
+			return "右 Win"
+		}
+	}
+	return strings.ToUpper(string(dk))
 }
 
 func splitAcceleratorParts(acc string) []string {
@@ -54,29 +123,19 @@ func FormatDisplay(accelerator string, platform string) string {
 	}
 
 	if dk, ok := doubletap.Parse(acc); ok {
-		if platform == "darwin" {
-			switch dk {
-			case doubletap.KeyCtrl:
-				return "双击 ⌃"
-			case doubletap.KeyAlt:
-				return "双击 ⌥"
-			case doubletap.KeyShift:
-				return "双击 ⇧"
-			case doubletap.KeyMeta:
-				return "双击 ⌘"
-			}
-		} else {
-			switch dk {
-			case doubletap.KeyCtrl:
-				return "双击 Ctrl"
-			case doubletap.KeyAlt:
-				return "双击 Alt"
-			case doubletap.KeyShift:
-				return "双击 Shift"
-			case doubletap.KeyMeta:
-				return "双击 Win"
-			}
+		name := formatKeyName(dk, platform)
+		if strings.HasPrefix(name, "左 ") || strings.HasPrefix(name, "右 ") {
+			return "双击" + name
 		}
+		return "双击 " + name
+	}
+
+	if hk, ok := doubletap.ParseHold(acc); ok {
+		name := formatKeyName(hk, platform)
+		if strings.HasPrefix(name, "左 ") || strings.HasPrefix(name, "右 ") {
+			return "长按" + name
+		}
+		return "长按 " + name
 	}
 
 	parts := splitAcceleratorParts(acc)

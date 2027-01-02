@@ -190,6 +190,11 @@ func runWinOCRWorker(jobs <-chan ocrJob) {
 			job.reply <- ocrJobResult{err: err}
 			continue
 		}
+		// Warmup job sends nil pixels to initialize WinRT COM factories eagerly at app launch.
+		if len(job.pixels) == 0 {
+			job.reply <- ocrJobResult{}
+			continue
+		}
 		lines, err := recognizeBGRAWithEngine(job.ctx, bufFactory, bmpStatics, engine, job.pixels, job.width, job.height)
 		job.reply <- ocrJobResult{lines: lines, err: err}
 	}
@@ -500,7 +505,13 @@ func detectFocusOffsetY(hwnd uintptr, winTop int32) int {
 	return int(pt.Y - winTop)
 }
 
-func captureWindowRegionBGRA(hwnd uintptr, isIM bool) ([]byte, int, int, bool) {
+func warmupWinOCR() {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, _ = recognizeWinBGRA(ctx, nil, 0, 0)
+}
+
+func captureWindowRegionBGRA(hwnd uintptr, profile ContextCropProfile) ([]byte, int, int, bool) {
 	if hwnd == 0 {
 		return nil, 0, 0, false
 	}
@@ -511,7 +522,7 @@ func captureWindowRegionBGRA(hwnd uintptr, isIM bool) ([]byte, int, int, bool) {
 	winW := int(rc.Right - rc.Left)
 	winH := int(rc.Bottom - rc.Top)
 	focusY := detectFocusOffsetY(hwnd, rc.Top)
-	crop := ComputeContextCrop(winW, winH, isIM, focusY)
+	crop := ComputeContextCropForProfile(winW, winH, profile, focusY)
 	if crop.W <= 0 || crop.H <= 0 {
 		return nil, 0, 0, false
 	}
@@ -635,8 +646,8 @@ func (b *win32Bridge) CaptureWindowContext(ctx context.Context, target *TargetWi
 		ctx, cancel = context.WithTimeout(context.Background(), time.Duration(DefaultContextTimeout)*time.Millisecond)
 		defer cancel()
 	}
-	isIM := IsSidebarChatApp(target)
-	pixels, w, h, ok := captureWindowRegionBGRA(target.HWND, isIM)
+	profile := DetectContextCropProfile(target)
+	pixels, w, h, ok := captureWindowRegionBGRA(target.HWND, profile)
 	if !ok {
 		return ""
 	}
@@ -644,5 +655,5 @@ func (b *win32Bridge) CaptureWindowContext(ctx context.Context, target *TargetWi
 	if err != nil || len(lines) == 0 {
 		return ""
 	}
-	return FormatOCRContext(lines, isIM, draft, DefaultContextMaxRunes)
+	return FormatOCRContext(lines, profile == CropProfileIM, draft, DefaultContextMaxRunes)
 }

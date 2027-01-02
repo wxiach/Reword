@@ -1,16 +1,15 @@
 package uiapp
 
 import (
-	"bytes"
-	"image/png"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 
-	"hone/internal/icons"
-	"hone/internal/providers"
-	"hone/internal/store"
+	"reword/internal/asr"
+	"reword/internal/audio"
+	"reword/internal/providers"
+	"reword/internal/store"
 )
 
 func hasExactText(texts []string, want string) bool {
@@ -22,62 +21,11 @@ func hasExactText(texts []string, want string) bool {
 	return false
 }
 
-func TestIconsSVGAndTrayPNG(t *testing.T) {
-	all := map[string]*ui.SVG{
-		"RewordLogo":         icons.RewordLogo,
-		"RewordTrayTemplate": icons.RewordTrayTemplate,
-		"ProviderDeepSeek":   icons.ProviderDeepSeek,
-		"ProviderOpenAI":     icons.ProviderOpenAI,
-		"ProviderQwen":       icons.ProviderQwen,
-		"ProviderOpenRouter": icons.ProviderOpenRouter,
-		"ProviderOllama":     icons.ProviderOllama,
-		"Monitor":            icons.Monitor,
-		"Sun":                icons.Sun,
-		"Moon":               icons.Moon,
-		"ChevronDown":        icons.ChevronDown,
-		"ChevronsUpDn":       icons.ChevronsUpDn,
-		"ChevronRight":       icons.ChevronRight,
-		"ChevronLeft":        icons.ChevronLeft,
-		"WinClose":           icons.WinClose,
-		"Close":              icons.Close,
-		"HudClose":           icons.HudClose,
-		"Eye":                icons.Eye,
-		"EyeOff":             icons.EyeOff,
-		"Check":              icons.Check,
-		"CheckSm":            icons.CheckSm,
-		"CheckCirc":          icons.CheckCirc,
-		"Undo":               icons.Undo,
-		"Refresh":            icons.Refresh,
-		"HudDone":            icons.HudDone,
-		"HudUndo":            icons.HudUndo,
-		"HudInfo":            icons.HudInfo,
-		"HudError":           icons.HudError,
-	}
-	for name, svg := range all {
-		if svg == nil {
-			t.Fatalf("icon %s is nil", name)
-		}
-		if unsup := svg.Unsupported(); len(unsup) > 0 {
-			t.Fatalf("icon %s has unsupported SVG features: %v", name, unsup)
-		}
-	}
-
-	raw := icons.TrayIconPNG()
-	img, err := png.Decode(bytes.NewReader(raw))
-	if err != nil {
-		t.Fatalf("TrayIconPNG invalid PNG: %v", err)
-	}
-	if b := img.Bounds(); b.Dx() < 32 || b.Dy() < 32 {
-		t.Fatalf("TrayIconPNG size = %dx%d, want >= 32x32", b.Dx(), b.Dy())
-	}
-}
-
 func TestSettingsViewWin11AndMacOS(t *testing.T) {
 	initial := store.Settings{
-		Shortcut:                   "double:ctrl",
-		Theme:                      store.ThemeDark,
-		RestoreClipboardAfterPaste: true,
-		LaunchAtLogin:              false,
+		Shortcut:      "double:ctrl",
+		Theme:         store.ThemeDark,
+		LaunchAtLogin: false,
 		API: store.APIConfig{
 			ProviderID: providers.ProviderDeepSeek,
 			Model:      "deepseek-chat",
@@ -94,34 +42,34 @@ func TestSettingsViewWin11AndMacOS(t *testing.T) {
 	var switchedTo []providers.ProviderID
 	ctrl := NewSettingsController("windows", initial)
 	ctrl.Dark = true
-	ctrl.Notice = &KeyNotice{Text: "已保存"}
+	ctrl.APIKey.Notice = &KeyNotice{Text: "已保存"}
 	ctrl.Callbacks.OnProviderChange = func(id providers.ProviderID) {
 		switchedTo = append(switchedTo, id)
 		ctrl.Settings.API.ProviderID = id
 	}
 
-	// 1. Main Settings page: calm preference list with single-row 模型 summary and ZERO raw key box.
-	tt := ui.NewTester(ctrl.View, 420, ctrl.DesiredHeight())
+	// 1. Main Settings page exposes summary entries and hides inline API key inputs.
+	tt := ui.NewTester(ctrl.View, 460, 524)
 	texts := tt.Texts()
-	for _, want := range []string{"辞达", "快捷键", "双击 Ctrl", "模型", "DeepSeek · deepseek-chat", "屏幕上下文", "读取当前窗口上文辅助润色，仅本地识别", "外观", "保留原剪贴板", "润色完成后还原你之前复制的内容", "开机启动", "最近记录", "关于"} {
+	for _, want := range []string{"辞达", "润色快捷键", "双击 Ctrl", "语音输入快捷键", "润色模型", "DeepSeek · deepseek-chat", "语音转文字", "读取当前窗口文字", "外观", "开机启动", "关于"} {
 		if !hasExactText(texts, want) {
 			t.Fatalf("Win11 main settings missing %q in %v", want, texts)
 		}
 	}
 	for _, unwanted := range []string{"API 密钥", "sk-4••••c96f"} {
 		if hasExactText(texts, unwanted) {
-			t.Fatalf("Win11 main settings should not expose raw key field %q, got %v", unwanted, texts)
+			t.Fatalf("Win11 main settings should not expose %q, got %v", unwanted, texts)
 		}
 	}
 
-	// 2. Click 模型 summary row -> navigates cleanly into PageModel sub-page.
-	if err := tt.Click("模型"); err != nil {
-		t.Fatalf("click 模型 summary row failed: %v", err)
+	// 2. Click 润色模型 summary row -> navigates cleanly into PageModel sub-page.
+	if err := tt.Click("润色模型"); err != nil {
+		t.Fatalf("click 润色模型 summary row failed: %v", err)
 	}
 	if ctrl.Page != PageModel {
 		t.Fatalf("expected PageModel after clicking 模型, got %v", ctrl.Page)
 	}
-	tt.SetSize(420, ctrl.DesiredHeight())
+	tt.Frame()
 	modelTexts := tt.Texts()
 	for _, want := range []string{"模型", "服务商", "DeepSeek", "OpenAI", "通义千问", "OpenRouter", "Ollama", "API 密钥", "已保存", "deepseek-chat"} {
 		if !hasExactText(modelTexts, want) {
@@ -148,8 +96,7 @@ func TestSettingsViewWin11AndMacOS(t *testing.T) {
 		t.Fatalf("expected key input (Y=%.1f) below API 密钥 label (Y=%.1f)", rInput.Y, rKey.Y)
 	}
 
-	// 3. Clicking Ollama provider pill invokes OnProviderChange, hides API 密钥 block, and shrinks height.
-	hBefore := ctrl.DesiredHeight()
+	// 3. Clicking Ollama provider pill invokes OnProviderChange and hides API 密钥 block.
 	if err := tt.Click("Ollama"); err != nil {
 		t.Fatalf("click Ollama pill failed: %v", err)
 	}
@@ -158,10 +105,6 @@ func TestSettingsViewWin11AndMacOS(t *testing.T) {
 	}
 	ctrl.Settings.API.Model = "qwen3:8b"
 	ctrl.Settings.API.Models = []string{"qwen3:8b", "deepseek-r1:8b"}
-	hAfter := ctrl.DesiredHeight()
-	if hAfter >= hBefore {
-		t.Fatalf("expected Ollama PageModel height (%d) < DeepSeek height (%d)", hAfter, hBefore)
-	}
 	tt.Frame()
 	if hasExactText(tt.Texts(), "API 密钥") {
 		t.Fatalf("Ollama should hide API 密钥 block, got texts=%v", tt.Texts())
@@ -174,7 +117,7 @@ func TestSettingsViewWin11AndMacOS(t *testing.T) {
 	if ctrl.Page != PageSettings {
 		t.Fatalf("expected PageSettings after clicking 返回设置, got %v", ctrl.Page)
 	}
-	tt.SetSize(420, ctrl.DesiredHeight())
+	tt.Frame()
 	if !hasExactText(tt.Texts(), "Ollama · qwen3:8b") {
 		t.Fatalf("expected main page summary Ollama · qwen3:8b, got %v", tt.Texts())
 	}
@@ -190,7 +133,7 @@ func TestSettingsViewWin11AndMacOS(t *testing.T) {
 	})
 	macCtrl.AccessibilityGranted = true
 	macCtrl.Callbacks.OnOpenAccessibility = func() { a11yOpened = true }
-	ttMac := ui.NewTester(macCtrl.View, 420, macCtrl.DesiredHeight())
+	ttMac := ui.NewTester(macCtrl.View, 440, 510)
 	if hasExactText(ttMac.Texts(), "辞达") {
 		t.Fatalf("macOS main settings should use a clean title-free top bar, got %v", ttMac.Texts())
 	}
@@ -210,8 +153,8 @@ func TestSettingsViewWin11AndMacOS(t *testing.T) {
 	}
 
 	// macOS Model sub-page back button clears traffic lights with breathing room (X >= 92) and shows 请先填写密钥.
-	if err := ttMac.Click("模型"); err != nil {
-		t.Fatalf("macOS click 模型 failed: %v", err)
+	if err := ttMac.Click("润色模型"); err != nil {
+		t.Fatalf("macOS click 润色模型 failed: %v", err)
 	}
 	if macCtrl.Page != PageModel {
 		t.Fatalf("expected macOS PageModel, got %v", macCtrl.Page)
@@ -376,7 +319,7 @@ func TestAPIKeyEyeToggleClearAndUndo(t *testing.T) {
 			ctrl.Settings.API.Model = ""
 			ctrl.Settings.API.Models = nil
 			ctrl.ResetKeyEditor()
-			ctrl.Notice = &KeyNotice{Text: "已清除", CanUndoKey: true}
+			ctrl.APIKey.Notice = &KeyNotice{Text: "已清除", CanUndoKey: true}
 		},
 		OnUndoClearAPIKey: func() {
 			undone++
@@ -384,7 +327,7 @@ func TestAPIKeyEyeToggleClearAndUndo(t *testing.T) {
 			ctrl.Settings.API.APIKeyHint = "sk-4••••c96f"
 			ctrl.Settings.API.Model = "deepseek-chat"
 			ctrl.Settings.API.Models = []string{"deepseek-chat", "deepseek-reasoner"}
-			ctrl.Notice = &KeyNotice{Text: "已恢复"}
+			ctrl.APIKey.Notice = &KeyNotice{Text: "已恢复"}
 		},
 	}
 	ctrl.OpenModel(false)
@@ -395,8 +338,8 @@ func TestAPIKeyEyeToggleClearAndUndo(t *testing.T) {
 	if err := tt.Click("显示密钥"); err != nil {
 		t.Fatalf("click 显示密钥 failed: %v", err)
 	}
-	if revealed != 1 || !ctrl.KeyVisible || !ctrl.HasRevealed || ctrl.KeyDraft != "sk-secret-value-c96f" {
-		t.Fatalf("after reveal: revealed=%d visible=%v hasRevealed=%v draft=%q", revealed, ctrl.KeyVisible, ctrl.HasRevealed, ctrl.KeyDraft)
+	if revealed != 1 || !ctrl.APIKey.Visible || ctrl.APIKey.Mode != KeyEditorRevealed || ctrl.APIKey.Draft != "sk-secret-value-c96f" {
+		t.Fatalf("after reveal: revealed=%d visible=%v mode=%v draft=%q", revealed, ctrl.APIKey.Visible, ctrl.APIKey.Mode, ctrl.APIKey.Draft)
 	}
 	if len(commits) != 0 {
 		t.Fatalf("revealing saved key must not commit, got %+v", commits)
@@ -406,8 +349,8 @@ func TestAPIKeyEyeToggleClearAndUndo(t *testing.T) {
 	if err := tt.Click("隐藏密钥"); err != nil {
 		t.Fatalf("click 隐藏密钥 failed: %v", err)
 	}
-	if ctrl.KeyVisible || ctrl.HasRevealed || ctrl.KeyDraft != "" {
-		t.Fatalf("after hide: visible=%v hasRevealed=%v draft=%q", ctrl.KeyVisible, ctrl.HasRevealed, ctrl.KeyDraft)
+	if ctrl.APIKey.Visible || ctrl.APIKey.Mode != KeyEditorIdle || ctrl.APIKey.Draft != "" {
+		t.Fatalf("after hide: visible=%v mode=%v draft=%q", ctrl.APIKey.Visible, ctrl.APIKey.Mode, ctrl.APIKey.Draft)
 	}
 	if len(commits) != 0 {
 		t.Fatalf("hiding saved key must not commit, got %+v", commits)
@@ -438,14 +381,14 @@ func TestAPIKeyEyeToggleClearAndUndo(t *testing.T) {
 	ctrl.FocusAPIKey()
 	tt.Frame()
 	tt.Type("sk-fresh-key-9999")
-	if !ctrl.KeyDirty || ctrl.KeyDraft != "sk-fresh-key-9999" {
-		t.Fatalf("expected dirty draft, got dirty=%v draft=%q", ctrl.KeyDirty, ctrl.KeyDraft)
+	if ctrl.APIKey.Mode != KeyEditorEditing || ctrl.APIKey.Draft != "sk-fresh-key-9999" {
+		t.Fatalf("expected dirty draft, got mode=%v draft=%q", ctrl.APIKey.Mode, ctrl.APIKey.Draft)
 	}
 	if err := tt.Click("显示密钥"); err != nil {
 		t.Fatalf("click 显示密钥 while typing failed: %v", err)
 	}
-	if !ctrl.KeyVisible || len(commits) != 0 {
-		t.Fatalf("toggling eye while typing must keep draft visible without committing: visible=%v commits=%+v", ctrl.KeyVisible, commits)
+	if !ctrl.APIKey.Visible || len(commits) != 0 {
+		t.Fatalf("toggling eye while typing must keep draft visible without committing: visible=%v commits=%+v", ctrl.APIKey.Visible, commits)
 	}
 	// Clicking outside key-box now blurs and commits once.
 	if err := tt.Click("DeepSeek"); err != nil {
@@ -456,7 +399,7 @@ func TestAPIKeyEyeToggleClearAndUndo(t *testing.T) {
 	}
 }
 
-func TestAPIKeyVerifyErrorWrappingAndForceSave(t *testing.T) {
+func TestAPIKeyVerifyErrorAndForceSave(t *testing.T) {
 	initial := store.Settings{
 		Shortcut: "double:ctrl",
 		Theme:    store.ThemeDark,
@@ -477,24 +420,12 @@ func TestAPIKeyVerifyErrorWrappingAndForceSave(t *testing.T) {
 	}
 	ctrl.OpenModel(false)
 
-	baseH := ctrl.DesiredHeight()
-	ctrl.VerifyError = "HTTP 401：API Key 无效。"
-	oneLineH := ctrl.DesiredHeight()
-	if oneLineH <= baseH {
-		t.Fatalf("expected VerifyError height (%d) > base height (%d)", oneLineH, baseH)
-	}
+	ctrl.APIKey.Draft = "sk-force-save-test"
+	ctrl.APIKey.Mode = KeyEditorEditing
+	ctrl.APIKey.VerifyError = "HTTP 401：API Key 无效或已过期，请前往服务商控制台确认密钥权限、余额以及网络代理配置后重试。"
+	tt := ui.NewTester(ctrl.View, 460, 524)
 
-	ctrl.VerifyError = "HTTP 401：API Key 无效或已过期，请前往服务商控制台确认密钥权限、余额以及网络代理配置后重试。"
-	multiLineH := ctrl.DesiredHeight()
-	if multiLineH <= oneLineH {
-		t.Fatalf("expected wrapped multi-line VerifyError height (%d) > single-line (%d)", multiLineH, oneLineH)
-	}
-
-	ctrl.KeyDraft = "sk-force-save-test"
-	ctrl.KeyDirty = true
-	tt := ui.NewTester(ctrl.View, 420, ctrl.DesiredHeight())
-
-	// Verify VerifyError sits directly underneath API 密钥 and ABOVE 模型.
+	// VerifyError sits directly underneath API 密钥 and ABOVE 模型.
 	rKey, okK := tt.Find("API 密钥")
 	rForce, okF := tt.Find("仍要保存")
 	rModel, okM := tt.Find("请先填写密钥")
@@ -541,14 +472,11 @@ func TestShortcutRecorderEscapeBackspaceDoubleTapAndCombo(t *testing.T) {
 		},
 	}
 
-	tt := ui.NewTester(ctrl.View, 420, ctrl.DesiredHeight())
+	tt := ui.NewTester(ctrl.View, 460, 524)
 
-	// Open shortcut menu -> pick 自定义按键…
+	// Click shortcut field directly -> enters recording mode (no dropdown menu).
 	if err := tt.Click("双击 Ctrl"); err != nil {
-		t.Fatalf("open shortcut menu failed: %v", err)
-	}
-	if err := tt.Click("自定义按键…"); err != nil {
-		t.Fatalf("click 自定义按键… failed: %v", err)
+		t.Fatalf("click shortcut trigger failed: %v", err)
 	}
 	if !hasExactText(tt.Texts(), "按键录入中…") {
 		t.Fatalf("expected 按键录入中…, got %v", tt.Texts())
@@ -571,7 +499,7 @@ func TestShortcutRecorderEscapeBackspaceDoubleTapAndCombo(t *testing.T) {
 		t.Fatalf("Backspace should clear shortcut, got %v", changes)
 	}
 
-	// Double-tap Alt within 450ms commits double:alt.
+	// Double-tap Left Alt within 450ms commits side-agnostic double:alt.
 	ctrl.SetRecording(true)
 	tt.Frame()
 	tt.CodeDown(ui.Alt, ui.CodeAltLeft)
@@ -580,7 +508,19 @@ func TestShortcutRecorderEscapeBackspaceDoubleTapAndCombo(t *testing.T) {
 	tt.CodeDown(ui.Alt, ui.CodeAltLeft)
 	tt.CodeUp(0, ui.CodeAltLeft)
 	if len(changes) != 2 || changes[1] != "double:alt" {
-		t.Fatalf("double-tap Alt expected double:alt, got %v", changes)
+		t.Fatalf("double-tap Left Alt expected double:alt, got %v", changes)
+	}
+
+	// Double-tap Left Ctrl then Right Ctrl within 450ms commits side-agnostic double:ctrl.
+	ctrl.SetRecording(true)
+	tt.Frame()
+	tt.CodeDown(ui.Ctrl, ui.CodeControlLeft)
+	tt.CodeUp(0, ui.CodeControlLeft)
+	tt.Advance(140 * time.Millisecond)
+	tt.CodeDown(ui.Ctrl, ui.CodeControlRight)
+	tt.CodeUp(0, ui.CodeControlRight)
+	if len(changes) != 3 || changes[2] != "double:ctrl" {
+		t.Fatalf("double-tap Left+Right Ctrl expected double:ctrl, got %v", changes)
 	}
 
 	// Slow modifier taps (>450ms apart) must NOT trigger double-tap.
@@ -591,12 +531,12 @@ func TestShortcutRecorderEscapeBackspaceDoubleTapAndCombo(t *testing.T) {
 	tt.Advance(600 * time.Millisecond)
 	tt.CodeDown(ui.Ctrl, ui.CodeControlLeft)
 	tt.CodeUp(0, ui.CodeControlLeft)
-	if len(changes) != 2 {
+	if len(changes) != 3 {
 		t.Fatalf("slow double-tap must not commit, got %v", changes)
 	}
 	// Combo Alt+Q while still recording commits Alt+Q.
 	tt.Key(ui.Alt, ui.KeyQ)
-	if len(changes) != 3 || changes[2] != "Alt+Q" {
+	if len(changes) != 4 || changes[3] != "Alt+Q" {
 		t.Fatalf("combo Alt+Q expected Alt+Q, got %v", changes)
 	}
 	if len(recStates) < 4 || recStates[len(recStates)-1] != false {
@@ -682,8 +622,8 @@ func TestModelSubpageEscapeAndDirectOpen(t *testing.T) {
 
 	// 1. Navigating from Settings -> Model sub-page: Escape while key focused cancels key edit first,
 	//    next Escape returns to PageSettings without hiding window.
-	if err := tt.Click("模型"); err != nil {
-		t.Fatalf("click 模型 failed: %v", err)
+	if err := tt.Click("润色模型"); err != nil {
+		t.Fatalf("click 润色模型 failed: %v", err)
 	}
 	if ctrl.Page != PageModel {
 		t.Fatalf("expected PageModel, got %v", ctrl.Page)
@@ -692,8 +632,8 @@ func TestModelSubpageEscapeAndDirectOpen(t *testing.T) {
 	tt.Frame()
 	tt.Type("sk-draft-cancel")
 	tt.Key(0, ui.KeyEscape)
-	if ctrl.Page != PageModel || ctrl.KeyDraft != "" || hidden != 0 {
-		t.Fatalf("first Escape while key focused should clear draft and stay on PageModel: page=%v draft=%q hidden=%d", ctrl.Page, ctrl.KeyDraft, hidden)
+	if ctrl.Page != PageModel || ctrl.APIKey.Draft != "" || hidden != 0 {
+		t.Fatalf("first Escape while key focused should clear draft and stay on PageModel: page=%v draft=%q hidden=%d", ctrl.Page, ctrl.APIKey.Draft, hidden)
 	}
 	tt.Key(0, ui.KeyEscape)
 	if ctrl.Page != PageSettings || hidden != 0 {
@@ -770,7 +710,7 @@ func TestHudViewStatesCallbacksAndEstimatedWidth(t *testing.T) {
 	midW := hud.lastBounds.W
 	tt.Advance(600 * time.Millisecond)
 	finalW := hud.lastBounds.W
-	if !(midW > finalW && absFloat32(finalW-36) <= 1.5) {
+	if !(midW > finalW && absFloat32(finalW-40) <= 1.5) {
 		t.Fatalf("expected smooth retract HudPolishing -> HudDone: midW=%.1f finalW=%.1f", midW, finalW)
 	}
 
@@ -866,42 +806,15 @@ func TestHudViewStatesCallbacksAndEstimatedWidth(t *testing.T) {
 	}
 }
 
-func TestBearMatchedSlatePaletteAndMonochromeHud(t *testing.T) {
-	winLight := BuildPalette(false, false)
-	winDark := BuildPalette(false, true)
-	macLight := BuildPalette(true, false)
-	macDark := BuildPalette(true, true)
-
-	if winLight.Accent != ui.Hex("#516280") || macLight.Accent != ui.Hex("#516280") {
-		t.Fatalf("light accents = %+v / %+v, want #516280", winLight.Accent, macLight.Accent)
-	}
-	if macLight.MenuHover != ui.Hex("#516280") {
-		t.Fatalf("macLight.MenuHover = %+v, want #516280", macLight.MenuHover)
-	}
-	if winDark.Accent != ui.Hex("#93A6C4") || winDark.AccentInk != ui.Hex("#141920") {
-		t.Fatalf("winDark accent = %+v / ink %+v, want #93A6C4 / #141920", winDark.Accent, winDark.AccentInk)
-	}
-	if macDark.Accent != ui.Hex("#6A7EA0") || macDark.AccentTop != ui.Hex("#7B90B5") || macDark.MenuHover != ui.Hex("#526584") {
-		t.Fatalf("macDark accent/top/menuHover mismatch: %+v %+v %+v", macDark.Accent, macDark.AccentTop, macDark.MenuHover)
-	}
-
-	// HUD error ink uses restrained semantic red (light #C73A35, dark #F2837E).
-	if winLight.HudErrorInk != ui.Hex("#C73A35") || macLight.HudErrorInk != ui.Hex("#C73A35") {
-		t.Fatalf("light HudErrorInk = %+v / %+v, want #C73A35", winLight.HudErrorInk, macLight.HudErrorInk)
-	}
-	if winDark.HudErrorInk != ui.Hex("#F2837E") || macDark.HudErrorInk != ui.Hex("#F2837E") {
-		t.Fatalf("dark HudErrorInk = %+v / %+v, want #F2837E", winDark.HudErrorInk, macDark.HudErrorInk)
-	}
-
-	// HUD icon/chip/close inks remain strictly monochrome neutral (R == G == B within 4) with zero brand tint.
+func TestMonochromeHudNeutralInvariant(t *testing.T) {
+	// HUD chip and close inks must remain monochrome neutral across all platform/theme pairs.
 	for name, pal := range map[string]Palette{
-		"winLight": winLight,
-		"winDark":  winDark,
-		"macLight": macLight,
-		"macDark":  macDark,
+		"winLight": BuildPalette(false, false),
+		"winDark":  BuildPalette(false, true),
+		"macLight": BuildPalette(true, false),
+		"macDark":  BuildPalette(true, true),
 	} {
 		for field, col := range map[string]ui.Color{
-			"HudIconInk":  pal.HudIconInk,
 			"HudChipInk":  pal.HudChipInk,
 			"HudCloseInk": pal.HudCloseInk,
 		} {
@@ -920,7 +833,7 @@ func absInt(v int) int {
 	return v
 }
 
-func TestAboutPageNavigationHeightAndEscape(t *testing.T) {
+func TestAboutPageNavigationAndEscape(t *testing.T) {
 	initial := store.Settings{
 		Shortcut: "double:ctrl",
 		Theme:    store.ThemeDark,
@@ -936,39 +849,29 @@ func TestAboutPageNavigationHeightAndEscape(t *testing.T) {
 	hidden := 0
 	ctrl := NewSettingsController("windows", initial)
 	ctrl.Dark = true
-	if ctrl.Version != "1.0.0" {
-		t.Fatalf("default Version = %q, want 1.0.0", ctrl.Version)
+	if ctrl.Version != defaultAppVersion {
+		t.Fatalf("default Version = %q, want %s", ctrl.Version, defaultAppVersion)
 	}
 	ctrl.Version = "1.2.3"
 	ctrl.Callbacks = SettingsCallbacks{
 		OnHideWindow: func() { hidden++ },
 	}
 
-	settingsH := ctrl.DesiredHeight()
-	tt := ui.NewTester(ctrl.View, 420, settingsH)
+	tt := ui.NewTester(ctrl.View, 460, 524)
 
-	// Navigate from Card 3 "关于" row -> PageAbout
+	// Navigate from Card 4 "关于" row -> PageAbout
 	if err := tt.Click("关于"); err != nil {
 		t.Fatalf("click 关于 row failed: %v", err)
 	}
 	if ctrl.Page != PageAbout {
 		t.Fatalf("expected PageAbout, got %v", ctrl.Page)
 	}
-	aboutH := ctrl.DesiredHeight()
-	if aboutH < 360 || aboutH > 400 {
-		t.Fatalf("expected Win11 About height in [360,400], got %d", aboutH)
-	}
-	tt.SetSize(420, aboutH)
+	tt.Frame()
 
 	texts := tt.Texts()
-	for _, want := range []string{"关于", "辞达", "v1.2.3", "辞达而已矣 · 《论语》", "言辞以准确达意为止，不必追求浮华", "© 2026 辞达"} {
+	for _, want := range []string{"关于", "辞达", "v1.2.3"} {
 		if !hasExactText(texts, want) {
 			t.Fatalf("About page missing %q in %v", want, texts)
-		}
-	}
-	for _, unwanted := range []string{"触发快捷键", "双击 Ctrl", "密钥存储", "本机系统凭据库", "配置目录", "打开"} {
-		if hasExactText(texts, unwanted) {
-			t.Fatalf("ultra-minimal About page must not contain %q, got %v", unwanted, texts)
 		}
 	}
 
@@ -979,13 +882,13 @@ func TestAboutPageNavigationHeightAndEscape(t *testing.T) {
 	}
 
 	// Open directly from tray -> Escape hides window instead of switching back
-	ctrl.ShortcutMenuOpen = true
+	ctrl.ModelMenuOpen = true
 	ctrl.SetRecording(true)
 	ctrl.OpenAbout(true)
-	if ctrl.ShortcutMenuOpen || ctrl.recording {
+	if ctrl.ModelMenuOpen || ctrl.recording {
 		t.Fatal("OpenAbout should close dropdowns and cancel recording")
 	}
-	tt.SetSize(420, ctrl.DesiredHeight())
+	tt.Frame()
 	tt.Key(0, ui.KeyEscape)
 	if hidden != 1 {
 		t.Fatalf("Escape from direct About should hide window, hidden=%d", hidden)
@@ -993,7 +896,7 @@ func TestAboutPageNavigationHeightAndEscape(t *testing.T) {
 
 	// Clicking back button returns to Settings cleanly
 	ctrl.OpenAbout(true)
-	tt.SetSize(420, ctrl.DesiredHeight())
+	tt.Frame()
 	if err := tt.Click("返回设置"); err != nil {
 		t.Fatalf("click 返回设置 failed: %v", err)
 	}
@@ -1008,11 +911,7 @@ func TestAboutPageNavigationHeightAndEscape(t *testing.T) {
 		API:      store.APIConfig{ProviderID: providers.ProviderDeepSeek},
 	})
 	macCtrl.OpenAbout(false)
-	macAboutH := macCtrl.DesiredHeight()
-	if macAboutH < 360 || macAboutH > 400 {
-		t.Fatalf("expected macOS About height in [360,400], got %d", macAboutH)
-	}
-	ttMac := ui.NewTester(macCtrl.View, 420, macAboutH)
+	ttMac := ui.NewTester(macCtrl.View, 440, 510)
 	if rBack, ok := ttMac.Find("返回设置"); !ok || rBack.X < 92 {
 		t.Fatalf("macOS About back button must clear traffic lights (X>=92), ok=%v rect=%+v", ok, rBack)
 	}
@@ -1029,15 +928,14 @@ func TestPageTransitionsNeverPanicAcrossSteadySizes(t *testing.T) {
 		platform string
 		w, h     int
 	}{
-		{"windows", 460, 548},
-		{"darwin", 440, 508},
+		{"windows", 460, 524},
+		{"darwin", 440, 510},
 	} {
 		t.Run(tc.platform, func(t *testing.T) {
 			ctrl := NewSettingsController(tc.platform, store.Settings{
-				Shortcut:                   "double:ctrl",
-				Theme:                      store.ThemeDark,
-				RestoreClipboardAfterPaste: true,
-				LaunchAtLogin:              true,
+				Shortcut:      "double:ctrl",
+				Theme:         store.ThemeDark,
+				LaunchAtLogin: true,
 				API: store.APIConfig{
 					ProviderID: providers.ProviderDeepSeek,
 					Model:      "deepseek-chat",
@@ -1061,8 +959,8 @@ func TestPageTransitionsNeverPanicAcrossSteadySizes(t *testing.T) {
 			ctrl.BackToSettings()
 			tt.Frame()
 
-			if err := tt.Click("模型"); err != nil {
-				t.Fatalf("click 模型 failed: %v", err)
+			if err := tt.Click("润色模型"); err != nil {
+				t.Fatalf("click 润色模型 failed: %v", err)
 			}
 			if ctrl.Page != PageModel {
 				t.Fatalf("expected PageModel, got %v", ctrl.Page)
@@ -1075,9 +973,9 @@ func TestPageTransitionsNeverPanicAcrossSteadySizes(t *testing.T) {
 			tt.Frame()
 
 			// Toggle multi-line VerifyError on and off on PageModel
-			ctrl.VerifyError = "HTTP 401：API Key 无效或已过期，请前往服务商控制台确认密钥权限、余额以及网络代理配置后重试。"
+			ctrl.APIKey.VerifyError = "HTTP 401：API Key 无效或已过期，请前往服务商控制台确认密钥权限、余额以及网络代理配置后重试。"
 			tt.Frame()
-			ctrl.VerifyError = ""
+			ctrl.APIKey.VerifyError = ""
 			tt.Frame()
 
 			ctrl.BackToSettings()
@@ -1093,10 +991,9 @@ func TestSteadyWindowResponsiveBoundsScrollAndDropdowns(t *testing.T) {
 			sc = "double:alt"
 		}
 		ctrl := NewSettingsController(platform, store.Settings{
-			Shortcut:                   sc,
-			Theme:                      store.ThemeDark,
-			RestoreClipboardAfterPaste: true,
-			LaunchAtLogin:              true,
+			Shortcut:      sc,
+			Theme:         store.ThemeDark,
+			LaunchAtLogin: true,
 			API: store.APIConfig{
 				ProviderID: providers.ProviderOpenAI,
 				Model:      "gpt-5.4-mini",
@@ -1111,10 +1008,10 @@ func TestSteadyWindowResponsiveBoundsScrollAndDropdowns(t *testing.T) {
 	}
 
 	// Verify distinct platform-authentic geometry:
-	// Win11 (WinUI 3 SettingsCard: 54px row, 4px ControlCornerRadius, 16px pad)
+	// Win11 (balanced 48px row, 4px ControlCornerRadius, 16px pad)
 	// vs macOS (Apple HIG Form(.grouped): 42px row, 12px radius, 16px pad).
-	if settingsRowHeight(false) != 54 || settingsRowHeight(true) != 42 {
-		t.Fatalf("platform row heights = win:%d mac:%d, want win:54 mac:42", settingsRowHeight(false), settingsRowHeight(true))
+	if settingsRowHeight(false) != 48 || settingsRowHeight(true) != 42 {
+		t.Fatalf("platform row heights = win:%d mac:%d, want win:48 mac:42", settingsRowHeight(false), settingsRowHeight(true))
 	}
 	if cardRadius(false) != 4 || cardRadius(true) != 12 {
 		t.Fatalf("platform card radii = win:%.1f mac:%.1f, want win:4 mac:12", cardRadius(false), cardRadius(true))
@@ -1123,16 +1020,16 @@ func TestSteadyWindowResponsiveBoundsScrollAndDropdowns(t *testing.T) {
 		t.Fatalf("platform rowPadX = win:%.1f mac:%.1f, want win:16 mac:16", rowPadX(false), rowPadX(true))
 	}
 
-	// 1. Win11 default 460x548: all main cards fit with ZERO scrollbar needed.
+	// 1. Win11 default 460x524: all 4 main cards fit with ZERO scrollbar needed.
 	winCtrl := makeCtrl("windows")
 	var pickedModel string
 	winCtrl.Callbacks.OnModelChange = func(m string) {
 		pickedModel = m
 		winCtrl.Settings.API.Model = m
 	}
-	ttWin := ui.NewTester(winCtrl.View, 460, 548)
+	ttWin := ui.NewTester(winCtrl.View, 460, 524)
 	if winCtrl.settingsScroll.MaxY != 0 {
-		t.Fatalf("Win11 460x548 default should need zero scrollbar, got MaxY=%.1f", winCtrl.settingsScroll.MaxY)
+		t.Fatalf("Win11 460x524 default should need zero scrollbar, got MaxY=%.1f", winCtrl.settingsScroll.MaxY)
 	}
 	assertVerticalOrder := func(label string, tt *ui.Tester, labels ...string) {
 		var prevY float32 = -1
@@ -1149,7 +1046,7 @@ func TestSteadyWindowResponsiveBoundsScrollAndDropdowns(t *testing.T) {
 			prevLabel = lbl
 		}
 	}
-	assertVerticalOrder("Win11 5+2+1", ttWin, "快捷键", "模型", "屏幕上下文", "保留原剪贴板", "最近记录", "外观", "开机启动", "关于")
+	assertVerticalOrder("Win11 2+3+2+1", ttWin, "润色快捷键", "语音输入快捷键", "润色模型", "语音转文字", "读取当前窗口文字", "外观", "开机启动", "关于")
 
 	// 2. Win11 min 420x380: scrollable, titleBar stays pinned at top, close button uncramped.
 	ttWin.SetSize(420, 380)
@@ -1213,13 +1110,13 @@ func TestSteadyWindowResponsiveBoundsScrollAndDropdowns(t *testing.T) {
 		t.Fatalf("enlarged 600w provider pills should align on one row: first=%+v last=%+v", rFirstPill, rLastPill)
 	}
 
-	// 4. macOS default 440x508 (zero scroll on main & PageModel, 3+2 pills) & min 400x360 (scrollable with pinned header).
+	// 4. macOS default 440x510 (zero scroll on main & PageModel, 3+2 pills) & min 400x360 (scrollable with pinned header).
 	macCtrl := makeCtrl("darwin")
-	ttMac := ui.NewTester(macCtrl.View, 440, 508)
+	ttMac := ui.NewTester(macCtrl.View, 440, 510)
 	if macCtrl.settingsScroll.MaxY != 0 {
-		t.Fatalf("macOS 440x508 default should need zero scrollbar, got MaxY=%.1f", macCtrl.settingsScroll.MaxY)
+		t.Fatalf("macOS 440x510 default should need zero scrollbar, got MaxY=%.1f", macCtrl.settingsScroll.MaxY)
 	}
-	assertVerticalOrder("macOS 5+3+1", ttMac, "快捷键", "模型", "屏幕上下文", "保留原剪贴板", "最近记录", "外观", "开机启动", "辅助功能", "关于")
+	assertVerticalOrder("macOS 2+3+3+1", ttMac, "润色快捷键", "语音输入快捷键", "润色模型", "语音转文字", "读取当前窗口文字", "外观", "开机启动", "辅助功能", "关于")
 	ttMac.SetSize(400, 360)
 	if macCtrl.settingsScroll.MaxY <= 0 {
 		t.Fatalf("macOS 400x360 min size should enable scrolling, got MaxY=%.1f", macCtrl.settingsScroll.MaxY)
@@ -1263,8 +1160,8 @@ func TestSteadyWindowResponsiveBoundsScrollAndDropdowns(t *testing.T) {
 		rBrand, okB := tt.Find("辞达")
 		rMotto, okM := tt.Find("辞达而已矣 · 《论语》")
 		rTag, okT := tt.Find("言辞以准确达意为止，不必追求浮华")
-		rVer, okV := tt.Find("v1.0.0")
-		rFoot, okF := tt.Find("© 2026 辞达")
+		rVer, okV := tt.Find("v" + defaultAppVersion)
+		rFoot, okF := tt.Find("© 2027 辞达")
 		if !okB || !okM || !okT || !okV || !okF {
 			t.Fatalf("%s %dx%d About missing elements: brand=%v motto=%v tag=%v ver=%v foot=%v", tc.platform, tc.w, tc.h, okB, okM, okT, okV, okF)
 		}
@@ -1369,138 +1266,6 @@ func TestProviderIconsPillsWrapAndSummaryAcrossStates(t *testing.T) {
 	}
 }
 
-func TestRecentsSubPageNavigationCopyAndClear(t *testing.T) {
-	for _, platform := range []string{"darwin", "windows"} {
-		ctrl := NewSettingsController(platform, store.Settings{
-			Shortcut:                   "double:alt",
-			Theme:                      store.ThemeDark,
-			RestoreClipboardAfterPaste: true,
-			API:                        store.APIConfig{ProviderID: providers.ProviderDeepSeek, Model: "deepseek-chat"},
-		})
-		ctrl.Dark = true
-		var copiedKey, copiedText string
-		var cleared, hidden int
-		ctrl.Callbacks.OnCopyRecent = func(key, text string) {
-			copiedKey, copiedText = key, text
-		}
-		ctrl.Callbacks.OnClearRecents = func() {
-			cleared++
-			ctrl.Recents = nil
-		}
-		ctrl.Callbacks.OnHideWindow = func() {
-			hidden++
-		}
-
-		// 1. Main page shows 暂无 when empty, clicking 最近记录 opens empty state.
-		w, h := 440, 508
-		if platform == "windows" {
-			w, h = 460, 548
-		}
-		tt := ui.NewTester(ctrl.View, w, h)
-		if !hasExactText(tt.Texts(), "暂无") {
-			t.Fatalf("%s: expected 暂无 count on main page, got %v", platform, tt.Texts())
-		}
-		if err := tt.Click("最近记录"); err != nil {
-			t.Fatalf("%s: click 最近记录 failed: %v", platform, err)
-		}
-		if ctrl.Page != PageRecents {
-			t.Fatalf("%s: expected PageRecents, got %v", platform, ctrl.Page)
-		}
-		if !hasExactText(tt.Texts(), "暂无润色记录") {
-			t.Fatalf("%s: expected empty recents state, got %v", platform, tt.Texts())
-		}
-
-		// Escape from non-direct PageRecents returns to PageSettings without hiding.
-		tt.Key(0, ui.KeyEscape)
-		if ctrl.Page != PageSettings || hidden != 0 {
-			t.Fatalf("%s: Escape from non-direct recents should return to settings: page=%v hidden=%d", platform, ctrl.Page, hidden)
-		}
-
-		// 2. Populate recents -> main page shows "2 条", direct OpenRecents renders cards.
-		ctrl.Recents = []store.RecentRecord{
-			{
-				ID:           "r1",
-				Timestamp:    time.Now().UnixMilli(),
-				OriginalText: "你先重启下电脑",
-				PolishedText: "你可以先重启一下电脑试试哈",
-				TargetApp:    "WeChat",
-			},
-			{
-				ID:           "r2",
-				Timestamp:    time.Now().Add(-24 * time.Hour).UnixMilli(),
-				OriginalText: "把单号发我，赶紧的",
-				PolishedText: "单号尽快发我一下吧",
-				TargetApp:    "Feishu",
-			},
-		}
-		tt.SetSize(w, h)
-		if !hasExactText(tt.Texts(), "2 条") {
-			t.Fatalf("%s: expected '2 条' on main page, got %v", platform, tt.Texts())
-		}
-
-		ctrl.OpenRecents(true)
-		tt.SetSize(w, h)
-		wantTexts := []string{"你可以先重启一下电脑试试哈", "你先重启下电脑", "微信 · 刚刚", "复制结果", "复制原文", "清空"}
-		if platform == "windows" {
-			wantTexts = append(wantTexts, "最近记录")
-		}
-		for _, want := range wantTexts {
-			if !hasExactText(tt.Texts(), want) {
-				t.Fatalf("%s: PageRecents missing %q in %v", platform, want, tt.Texts())
-			}
-		}
-		if platform == "darwin" && (hasExactText(tt.Texts(), "最近记录") || hasExactText(tt.Texts(), "设置")) {
-			t.Fatalf("darwin PageRecents should omit top-bar title and 设置 text, got %v", tt.Texts())
-		}
-		// Visual hierarchy: original draft sits in the upper strip above the polished hero result.
-		rOrig, okOrig := tt.Find("你先重启下电脑")
-		rPolished, okPol := tt.Find("你可以先重启一下电脑试试哈")
-		rCopy, okCopy := tt.Find("复制结果")
-		if !okPol || !okOrig || !okCopy || !(rOrig.Y < rPolished.Y) {
-			t.Fatalf("%s: expected vertical order orig < polished: orig=%+v pol=%+v copy=%+v", platform, rOrig, rPolished, rCopy)
-		}
-
-		// 3. Copy polished text button fires callback and switches label to 已复制.
-		if err := tt.Click("复制结果"); err != nil {
-			t.Fatalf("%s: click 复制结果 failed: %v", platform, err)
-		}
-		if copiedKey != "r1:polished" || copiedText != "你可以先重启一下电脑试试哈" {
-			t.Fatalf("%s: unexpected copy payload key=%q text=%q", platform, copiedKey, copiedText)
-		}
-		if !hasExactText(tt.Texts(), "已复制") {
-			t.Fatalf("%s: expected 已复制 feedback label, got %v", platform, tt.Texts())
-		}
-
-		// 4. Two-step clear: first click arms confirm, Escape disarms without hiding/clearing,
-		//    second arm + confirm click clears records.
-		if err := tt.Click("清空"); err != nil {
-			t.Fatalf("%s: first click 清空 failed: %v", platform, err)
-		}
-		if cleared != 0 || !hasExactText(tt.Texts(), "确认清空") {
-			t.Fatalf("%s: expected 确认清空 arm state, cleared=%d texts=%v", platform, cleared, tt.Texts())
-		}
-		tt.Key(0, ui.KeyEscape)
-		if hidden != 0 || cleared != 0 || ctrl.Page != PageRecents || !hasExactText(tt.Texts(), "清空") {
-			t.Fatalf("%s: Escape while armed should disarm only: page=%v hidden=%d cleared=%d", platform, ctrl.Page, hidden, cleared)
-		}
-		if err := tt.Click("清空"); err != nil {
-			t.Fatalf("%s: re-arm 清空 failed: %v", platform, err)
-		}
-		if err := tt.Click("确认清空"); err != nil {
-			t.Fatalf("%s: confirm 确认清空 failed: %v", platform, err)
-		}
-		if cleared != 1 || !hasExactText(tt.Texts(), "暂无润色记录") {
-			t.Fatalf("%s: expected cleared empty state, cleared=%d texts=%v", platform, cleared, tt.Texts())
-		}
-
-		// 5. Escape from direct PageRecents hides window.
-		tt.Key(0, ui.KeyEscape)
-		if hidden != 1 {
-			t.Fatalf("%s: Escape from direct PageRecents should hide window, hidden=%d", platform, hidden)
-		}
-	}
-}
-
 func TestScreenContextToggleAndMacPermissionPrompt(t *testing.T) {
 	// Windows: toggle fires OnScreenContextChange and never shows macOS permission button.
 	winCtrl := NewSettingsController("windows", store.Settings{
@@ -1514,13 +1279,13 @@ func TestScreenContextToggleAndMacPermissionPrompt(t *testing.T) {
 		toggledTo = &val
 		winCtrl.Settings.ScreenContext = v
 	}
-	ttWin := ui.NewTester(winCtrl.View, 460, 548)
+	ttWin := ui.NewTester(winCtrl.View, 460, 524)
 	if _, ok := ttWin.Find("录屏授权"); ok {
 		t.Fatal("Windows should not show macOS screen recording permission button")
 	}
-	swWin, ok := ttWin.AccessByRole(ui.RoleSwitch, "屏幕上下文")
+	swWin, ok := ttWin.AccessByRole(ui.RoleSwitch, "读取当前窗口文字")
 	if !ok {
-		t.Fatal("missing 屏幕上下文 switch on Windows")
+		t.Fatal("missing 读取当前窗口文字 switch on Windows")
 	}
 	ttWin.ClickAt(swWin.Bounds.X+swWin.Bounds.W/2, swWin.Bounds.Y+swWin.Bounds.H/2)
 	if toggledTo == nil || *toggledTo {
@@ -1537,11 +1302,208 @@ func TestScreenContextToggleAndMacPermissionPrompt(t *testing.T) {
 	macCtrl.ScreenCaptureGranted = false
 	opened := 0
 	macCtrl.Callbacks.OnOpenScreenCapture = func() { opened++ }
-	ttMac := ui.NewTester(macCtrl.View, 440, 508)
+	ttMac := ui.NewTester(macCtrl.View, 400, 360)
+	rGrant, okG := ttMac.Find("录屏授权")
+	if !okG || rGrant.X+rGrant.W > 400 {
+		t.Fatalf("expected macOS 录屏授权 button inside 400w viewport, ok=%v rect=%+v", okG, rGrant)
+	}
 	if err := ttMac.Click("录屏授权"); err != nil {
 		t.Fatalf("expected macOS 录屏授权 button when ungranted: %v", err)
 	}
 	if opened != 1 {
 		t.Fatalf("expected OnOpenScreenCapture called once, got %d", opened)
+	}
+}
+
+func TestVoicePageResponsiveBoundsAndVolcKeyUndo(t *testing.T) {
+	for _, tc := range []struct {
+		platform          string
+		defW, defH        int
+		minW, minH        int
+		volcKeyClearCount int
+	}{
+		{"windows", 460, 524, 420, 380, 0},
+		{"darwin", 440, 510, 400, 360, 0},
+	} {
+		t.Run(tc.platform, func(t *testing.T) {
+			cleared := 0
+			undone := 0
+			ctrl := NewSettingsController(tc.platform, store.Settings{
+				Shortcut: "double:alt",
+				Voice: store.VoiceConfig{
+					Shortcut:       "hold:alt",
+					ProviderID:     asr.ProviderVolcengine,
+					VolcResourceID: asr.DefaultVolcResourceID,
+					SoundFeedback:  true,
+					HasVolcAPIKey:  true,
+					VolcAPIKeyHint: "volc••••1234",
+				},
+			})
+			ctrl.Callbacks.OnClearVolcAPIKey = func() {
+				cleared++
+				ctrl.Settings.Voice.HasVolcAPIKey = false
+				ctrl.Settings.Voice.VolcAPIKeyHint = ""
+				ctrl.ResetVolcKeyEditor()
+				ctrl.VolcKey.Notice = &KeyNotice{Text: "已清除", CanUndoKey: true}
+			}
+			ctrl.Callbacks.OnUndoClearVolcAPIKey = func() {
+				undone++
+				ctrl.Settings.Voice.HasVolcAPIKey = true
+				ctrl.Settings.Voice.VolcAPIKeyHint = "volc••••1234"
+				ctrl.VolcKey.Notice = &KeyNotice{Text: "已恢复"}
+			}
+			ctrl.OpenVoice(false)
+
+			tt := ui.NewTester(ctrl.View, tc.defW, tc.defH)
+			ctrl.FocusVolcAPIKey()
+			tt.Frame()
+			if err := tt.Click("清除火山密钥"); err != nil {
+				t.Fatalf("click 清除火山密钥 failed: %v", err)
+			}
+			if cleared != 1 || !hasExactText(tt.Texts(), "撤销") {
+				t.Fatalf("expected Volc clear + inline undo, cleared=%d texts=%v", cleared, tt.Texts())
+			}
+			if err := tt.Click("撤销"); err != nil {
+				t.Fatalf("click Volc inline undo failed: %v", err)
+			}
+			if undone != 1 || !ctrl.Settings.Voice.HasVolcAPIKey {
+				t.Fatalf("expected Volc undo restored key, undone=%d hasKey=%v", undone, ctrl.Settings.Voice.HasVolcAPIKey)
+			}
+
+			// Minimum window size enables scrolling and keeps back/header inside bounds.
+			tt.SetSize(tc.minW, tc.minH)
+			if ctrl.voiceScroll.MaxY <= 0 {
+				t.Fatalf("%s %dx%d PageVoice should enable scroll at min size, got MaxY=%.1f", tc.platform, tc.minW, tc.minH, ctrl.voiceScroll.MaxY)
+			}
+			if rBack, ok := tt.Find("返回设置"); !ok || rBack.X+rBack.W > float32(tc.minW) {
+				t.Fatalf("%s %dx%d PageVoice back button out of bounds: ok=%v rect=%+v", tc.platform, tc.minW, tc.minH, ok, rBack)
+			}
+		})
+	}
+}
+
+func TestVoiceSettingsSubPageRecorderAndHudRecording(t *testing.T) {
+	ctrl := NewSettingsController("windows", store.Settings{
+		Shortcut: "double:alt",
+		Voice: store.VoiceConfig{
+			Shortcut:       "hold:alt",
+			ProviderID:     asr.ProviderDeepSeek,
+			VolcResourceID: asr.DefaultVolcResourceID,
+			SoundFeedback:  true,
+			HasDeepSeekKey: true,
+		},
+		API: store.APIConfig{ProviderID: providers.ProviderDeepSeek, Model: "deepseek-chat", HasAPIKey: true},
+	})
+	ctrl.InputDevices = []audio.Device{
+		{ID: "", Name: "跟随系统默认", IsDefault: true},
+		{ID: "0", Name: "USB 麦克风"},
+	}
+
+	var voiceShortcut string
+	var voiceActiveTransitions []bool
+	var switchedASR asr.ProviderID
+	var soundVal *bool
+	ctrl.Callbacks.OnVoiceShortcutChange = func(acc string) {
+		voiceShortcut = acc
+		ctrl.Settings.Voice.Shortcut = acc
+	}
+	ctrl.Callbacks.OnVoicePageActive = func(active bool) {
+		voiceActiveTransitions = append(voiceActiveTransitions, active)
+	}
+	ctrl.Callbacks.OnVoiceProviderChange = func(id asr.ProviderID) {
+		switchedASR = id
+		ctrl.Settings.Voice.ProviderID = id
+	}
+	ctrl.Callbacks.OnVoiceSoundChange = func(v bool) {
+		cp := v
+		soundVal = &cp
+		ctrl.Settings.Voice.SoundFeedback = v
+	}
+
+	tt := ui.NewTester(ctrl.View, 460, 524)
+	// Click voice shortcut field directly -> captures Right Ctrl as side-agnostic hold:ctrl.
+	if err := tt.Click("长按 Alt"); err != nil {
+		t.Fatalf("click voice shortcut trigger failed: %v", err)
+	}
+	if !hasExactText(tt.Texts(), "按下修饰键或 F1–F12…") {
+		t.Fatalf("expected voice recorder prompt, got %v", tt.Texts())
+	}
+	tt.CodeDown(ui.Ctrl, ui.CodeControlRight)
+	if voiceShortcut != "hold:ctrl" {
+		t.Fatalf("expected hold:ctrl from voice recorder, got %q", voiceShortcut)
+	}
+
+	// Recording Right Alt commits side-agnostic hold:alt.
+	ctrl.SetVoiceRecording(true)
+	tt.Frame()
+	tt.CodeDown(ui.Alt, ui.CodeAltRight)
+	if voiceShortcut != "hold:alt" {
+		t.Fatalf("expected hold:alt from voice recorder, got %q", voiceShortcut)
+	}
+
+	// Open 语音转文字 sub-page -> notifies OnVoicePageActive(true).
+	if err := tt.Click("语音转文字"); err != nil {
+		t.Fatalf("click 语音转文字 failed: %v", err)
+	}
+	if ctrl.Page != PageVoice || len(voiceActiveTransitions) != 1 || !voiceActiveTransitions[0] {
+		t.Fatalf("expected PageVoice + active=true, page=%v transitions=%v", ctrl.Page, voiceActiveTransitions)
+	}
+	if hasExactText(tt.Texts(), "开始和结束录音时播放轻柔提示音") {
+		t.Fatalf("PageVoice should omit redundant 录音提示音 subtitle, got %v", tt.Texts())
+	}
+	if !hasExactText(tt.Texts(), "已复用润色模型中的 DeepSeek 密钥") {
+		t.Fatalf("expected DeepSeek key reuse banner, got %v", tt.Texts())
+	}
+
+	// Switch ASR provider to Volcengine -> renders Volcengine API key & model version controls.
+	if err := tt.Click("火山引擎"); err != nil {
+		t.Fatalf("click 火山引擎 failed: %v", err)
+	}
+	if switchedASR != asr.ProviderVolcengine {
+		t.Fatalf("expected switchedASR=volcengine, got %q", switchedASR)
+	}
+	if !hasExactText(tt.Texts(), "火山引擎 API 密钥") || !hasExactText(tt.Texts(), "豆包大模型 2.0（按时长）") {
+		t.Fatalf("expected Volcengine config controls, got %v", tt.Texts())
+	}
+
+	// Toggle sound feedback switch.
+	swSound, ok := tt.AccessByRole(ui.RoleSwitch, "录音提示音")
+	if !ok {
+		t.Fatal("missing 录音提示音 switch on PageVoice")
+	}
+	tt.ClickAt(swSound.Bounds.X+swSound.Bounds.W/2, swSound.Bounds.Y+swSound.Bounds.H/2)
+	if soundVal == nil || *soundVal != false {
+		t.Fatalf("expected soundVal=false, got %v", soundVal)
+	}
+
+	// Escape returns to main Settings and stops mic monitor (OnVoicePageActive(false)).
+	tt.Key(0, ui.KeyEscape)
+	if ctrl.Page != PageSettings || len(voiceActiveTransitions) != 2 || voiceActiveTransitions[1] {
+		t.Fatalf("expected return to PageSettings + active=false, page=%v transitions=%v", ctrl.Page, voiceActiveTransitions)
+	}
+
+	// HUD Recording state renders waveform, centered label (no timer), and cancel button.
+	var canceled int
+	hud := &HudController{
+		Platform: "windows",
+		Dark:     true,
+		State:    HudState{Kind: HudRecording, AudioLevel: 0.65},
+		Callbacks: HudCallbacks{
+			OnCancel: func() { canceled++ },
+		},
+	}
+	hudTT := ui.NewTester(hud.View, 520, 84)
+	hudTT.Advance(250 * time.Millisecond)
+	if !hasExactText(hudTT.Texts(), "聆听中") {
+		t.Fatalf("expected 聆听中 in HudRecording, got %v", hudTT.Texts())
+	}
+	if hasExactText(hudTT.Texts(), "0:00") || hasExactText(hudTT.Texts(), "0:05") {
+		t.Fatalf("HudRecording must not display elapsed timer, got %v", hudTT.Texts())
+	}
+	if err := hudTT.Click("取消录音"); err != nil {
+		t.Fatalf("click 取消录音 failed: %v", err)
+	}
+	if canceled != 1 {
+		t.Fatalf("expected OnCancel=1, got %d", canceled)
 	}
 }

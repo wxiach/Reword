@@ -7,7 +7,7 @@ import (
 	"time"
 	"unsafe"
 
-	"hone/internal/doubletap"
+	"reword/internal/doubletap"
 )
 
 func TestWinStructSizes(t *testing.T) {
@@ -83,5 +83,36 @@ func TestDoubleTapWatcherRepeatedSwitchNoDeadlock(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
 		t.Fatalf("SetDoubleTapWatcher switching took too long (possible deadlock): %v", elapsed)
+	}
+
+	if err := b.SetHoldKeyWatcher(doubletap.KeyRCtrl, HoldCallbacks{}); err != nil {
+		t.Fatalf("SetHoldKeyWatcher(KeyRCtrl) failed: %v", err)
+	}
+	if err := b.SetDoubleTapWatcher(doubletap.KeyRCtrl, func() {}); err != nil {
+		t.Fatalf("SetDoubleTapWatcher(KeyRCtrl) alongside hold failed: %v", err)
+	}
+	if err := b.SetHoldKeyWatcher("", HoldCallbacks{}); err != nil {
+		t.Fatalf("clearing hold watcher failed: %v", err)
+	}
+	if err := b.SetDoubleTapWatcher("", nil); err != nil {
+		t.Fatalf("clearing double-tap watcher failed: %v", err)
+	}
+}
+
+func TestWinVKMappingSideSpecificAndFunctionKeys(t *testing.T) {
+	if got := vkToDoubleTapKey(vkLControl); got != doubletap.KeyLCtrl {
+		t.Fatalf("vkLControl -> %q, want lctrl", got)
+	}
+	if got := vkToDoubleTapKey(vkRControl); got != doubletap.KeyRCtrl {
+		t.Fatalf("vkRControl -> %q, want rctrl", got)
+	}
+	if got := vkToDoubleTapKey(vkRMenu); got != doubletap.KeyRAlt {
+		t.Fatalf("vkRMenu -> %q, want ralt", got)
+	}
+	if got := vkToDoubleTapKey(vkEscape); got != doubletap.KeyEsc {
+		t.Fatalf("vkEscape -> %q, want esc", got)
+	}
+	if got := vkToDoubleTapKey(vkF1 + 1); got != doubletap.KeyF2 {
+		t.Fatalf("vkF2 -> %q, want f2", got)
 	}
 }

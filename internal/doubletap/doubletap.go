@@ -8,12 +8,73 @@ import (
 type Key string
 
 const (
-	KeyCtrl  Key = "ctrl"
-	KeyAlt   Key = "alt"
-	KeyShift Key = "shift"
-	KeyMeta  Key = "meta"
-	KeyOther Key = "other"
+	KeyCtrl   Key = "ctrl"
+	KeyLCtrl  Key = "lctrl"
+	KeyRCtrl  Key = "rctrl"
+	KeyAlt    Key = "alt"
+	KeyLAlt   Key = "lalt"
+	KeyRAlt   Key = "ralt"
+	KeyShift  Key = "shift"
+	KeyLShift Key = "lshift"
+	KeyRShift Key = "rshift"
+	KeyMeta   Key = "meta"
+	KeyLMeta  Key = "lmeta"
+	KeyRMeta  Key = "rmeta"
+	KeyF1     Key = "f1"
+	KeyF2     Key = "f2"
+	KeyF3     Key = "f3"
+	KeyF4     Key = "f4"
+	KeyF5     Key = "f5"
+	KeyF6     Key = "f6"
+	KeyF7     Key = "f7"
+	KeyF8     Key = "f8"
+	KeyF9     Key = "f9"
+	KeyF10    Key = "f10"
+	KeyF11    Key = "f11"
+	KeyF12    Key = "f12"
+	KeyEsc    Key = "esc"
+	KeyOther  Key = "other"
 )
+
+// NormalizeGeneric collapses side-specific modifier keys into their generic counterparts.
+func NormalizeGeneric(k Key) Key {
+	switch k {
+	case KeyLCtrl, KeyRCtrl:
+		return KeyCtrl
+	case KeyLAlt, KeyRAlt:
+		return KeyAlt
+	case KeyLShift, KeyRShift:
+		return KeyShift
+	case KeyLMeta, KeyRMeta:
+		return KeyMeta
+	default:
+		return k
+	}
+}
+
+// Matches reports whether actual physical key satisfies target key.
+// Generic modifier targets (ctrl/alt/shift/meta) match either side,
+// while side-specific targets (lctrl/rctrl/etc.) match only that side.
+func Matches(target, actual Key) bool {
+	if target == "" || actual == "" {
+		return false
+	}
+	if target == actual {
+		return true
+	}
+	switch target {
+	case KeyCtrl:
+		return actual == KeyLCtrl || actual == KeyRCtrl
+	case KeyAlt:
+		return actual == KeyLAlt || actual == KeyRAlt
+	case KeyShift:
+		return actual == KeyLShift || actual == KeyRShift
+	case KeyMeta:
+		return actual == KeyLMeta || actual == KeyRMeta
+	default:
+		return false
+	}
+}
 
 type EventType int
 
@@ -77,7 +138,7 @@ func (d *Detector) OnKeyEvent(ev Event) bool {
 	if ev.Injected {
 		return false
 	}
-	if ev.Key != d.target {
+	if !Matches(d.target, ev.Key) {
 		if ev.Type == EventDown {
 			d.dirty = true
 			d.hasLastTap = false
@@ -127,7 +188,10 @@ func (d *Detector) OnKeyEvent(ev Event) bool {
 	return false
 }
 
-var doubleTapRe = regexp.MustCompile(`^double:(ctrl|alt|shift|meta)$`)
+var (
+	doubleTapRe = regexp.MustCompile(`^double:(lctrl|rctrl|ctrl|lalt|ralt|alt|lshift|rshift|shift|lmeta|rmeta|meta)$`)
+	holdKeyRe   = regexp.MustCompile(`^hold:(lctrl|rctrl|ctrl|lalt|ralt|alt|lshift|rshift|shift|lmeta|rmeta|meta|f[1-9]|f1[0-2])$`)
+)
 
 func Parse(shortcut string) (Key, bool) {
 	m := doubleTapRe.FindStringSubmatch(strings.ToLower(strings.TrimSpace(shortcut)))
@@ -139,4 +203,16 @@ func Parse(shortcut string) (Key, bool) {
 
 func Make(key Key) string {
 	return "double:" + string(key)
+}
+
+func ParseHold(shortcut string) (Key, bool) {
+	m := holdKeyRe.FindStringSubmatch(strings.ToLower(strings.TrimSpace(shortcut)))
+	if len(m) != 2 {
+		return "", false
+	}
+	return Key(m[1]), true
+}
+
+func MakeHold(key Key) string {
+	return "hold:" + string(key)
 }

@@ -5,7 +5,7 @@ package osbridge
 import (
 	"testing"
 
-	"hone/internal/doubletap"
+	"reword/internal/doubletap"
 )
 
 func TestDarwinKeyEventFromCGDoubleTap(t *testing.T) {

@@ -10,7 +10,7 @@ if ! command -v go >/dev/null 2>&1; then
   exit 1
 fi
 
-VERSION="${VERSION:-1.0.0}"
+VERSION="${VERSION:-0.1.0}"
 
 ARCH="${GOARCH:-${1:-}}"
 if [[ -z "${ARCH}" ]]; then
@@ -91,6 +91,8 @@ cat > "${CONTENTS_DIR}/Info.plist" <<EOF
 	<string>13.0</string>
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>辞达需要访问麦克风以进行语音输入与转写。</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 </dict>

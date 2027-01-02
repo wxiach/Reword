@@ -1,0 +1,97 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Check version matches tag
+        run: go run scripts/version.go --check "$GITHUB_REF_NAME"
+      - name: Vet cross-platform targets
+        run: |
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./...
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet ./...
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          NOTES_FILE="release-notes.md"
+          awk -v ver="$TAG" '
+            /^## / {
+              if (found) exit
+              if ($2 == ver) { found = 1; next }
+            }
+            found { print }
+          ' CHANGELOG.md > "$NOTES_FILE" || true
+          if [ -s "$NOTES_FILE" ]; then
+            gh release create "$TAG" --draft --title "$TAG" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$TAG" --draft --title "$TAG" --generate-notes
+          fi
+
+  build-windows:
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Run Windows tests
+        run: go test -count=1 ./...
+      - name: Package Windows amd64
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}".TrimStart('v')
+          .\scripts\package-windows.ps1 -Version $ver -Arch amd64
+          Compress-Archive -Path dist\Reword.exe -DestinationPath "dist\Reword-${{ github.ref_name }}-windows-amd64.zip" -Force
+      - name: Upload Windows asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ github.ref_name }}" "dist/Reword-${{ github.ref_name }}-windows-amd64.zip" --clobber
+
+  build-macos:
+    needs: verify
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, amd64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Run macOS tests
+        if: matrix.arch == 'arm64'
+        run: go test -count=1 ./...
+      - name: Package macOS ${{ matrix.arch }}
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          VERSION="$VER" GOARCH="${{ matrix.arch }}" ./scripts/package-macos.sh
+          ditto -c -k --sequesterRsrc --keepParent dist/Reword.app "dist/Reword-${GITHUB_REF_NAME}-macos-${{ matrix.arch }}.zip"
+      - name: Upload macOS asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ github.ref_name }}" "dist/Reword-${{ github.ref_name }}-macos-${{ matrix.arch }}.zip" --clobber
+
+  publish:
+    needs: [verify, build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release edit "${{ github.ref_name }}" --draft=false

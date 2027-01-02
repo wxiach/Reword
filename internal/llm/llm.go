@@ -15,9 +15,9 @@ import (
 
 	"github.com/egoist/mygo/netproxy"
 
-	"hone/internal/presets"
-	"hone/internal/providers"
-	"hone/internal/store"
+	"reword/internal/presets"
+	"reword/internal/providers"
+	"reword/internal/store"
 )
 
 var ErrUserCancelled = errors.New("UserCancelled")
@@ -177,14 +177,29 @@ func extractDelta(data string) (content string, errMsg string, errCode int) {
 	return "", msg, code
 }
 
-func (s *Service) shouldOmitThinking(providerID providers.ProviderID, model string) bool {
+type thinkingMode int
+
+const (
+	thinkingNone thinkingMode = iota
+	thinkingDisabled
+	thinkingLow
+)
+
+func (s *Service) resolveThinkingMode(providerID providers.ProviderID, model string) thinkingMode {
 	if providerID == providers.ProviderOpenAI {
-		return true
+		return thinkingNone
 	}
 	key := string(providerID) + "|" + model
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.omitThinking[key]
+	unsupported := s.omitThinking[key]
+	s.mu.Unlock()
+	if unsupported {
+		return thinkingNone
+	}
+	if providerID == providers.ProviderDeepSeek {
+		return thinkingLow
+	}
+	return thinkingDisabled
 }
 
 func (s *Service) markThinkingUnsupported(providerID providers.ProviderID, model string) {
@@ -203,6 +218,8 @@ func isThinkingRejection(statusCode int, detail string) bool {
 	}
 	lower := strings.ToLower(detail)
 	return strings.Contains(lower, "thinking") ||
+		strings.Contains(lower, "reasoning_effort") ||
+		strings.Contains(lower, "reasoning") ||
 		strings.Contains(lower, "unknown parameter") ||
 		strings.Contains(lower, "unrecognized") ||
 		strings.Contains(lower, "extra_forbidden") ||
@@ -214,6 +231,16 @@ func (s *Service) PolishText(text string, targetApp string) (PolishResult, error
 }
 
 func (s *Service) PolishTextWithContext(text string, targetApp string, screenContext string) (PolishResult, error) {
+	messages := presets.BuildPolishMessagesWithContext(text, targetApp, screenContext)
+	return s.polishWithMessages(text, messages, presets.NaturalPolishTemperature)
+}
+
+func (s *Service) PolishVoiceWithContext(transcript string, targetApp string, screenContext string) (PolishResult, error) {
+	messages := presets.BuildVoicePolishMessagesWithContext(transcript, targetApp, screenContext)
+	return s.polishWithMessages(transcript, messages, presets.VoicePolishTemperature)
+}
+
+func (s *Service) polishWithMessages(text string, messages []presets.ChatMessage, temperature float64) (PolishResult, error) {
 	cfg := s.store.GetSettings()
 	spec := providers.Get(cfg.API.ProviderID)
 	baseURL := s.resolveBaseURL(spec.ID)
@@ -257,16 +284,21 @@ func (s *Service) PolishTextWithContext(text string, targetApp string, screenCon
 		endpoint = baseURL
 	}
 
-	messages := presets.BuildPolishMessagesWithContext(text, targetApp, screenContext)
-	sendPolishRequest := func(disableThinking bool) (*http.Response, error) {
+	sendPolishRequest := func(mode thinkingMode) (*http.Response, error) {
 		payload := map[string]any{
-			"model":       model,
-			"messages":    messages,
-			"temperature": presets.NaturalPolishTemperature,
-			"stream":      true,
+			"model":    model,
+			"messages": messages,
+			"stream":   true,
 		}
-		if disableThinking {
+		switch mode {
+		case thinkingLow:
+			payload["thinking"] = map[string]string{"type": "enabled"}
+			payload["reasoning_effort"] = "low"
+		case thinkingDisabled:
+			payload["temperature"] = temperature
 			payload["thinking"] = map[string]string{"type": "disabled"}
+		default:
+			payload["temperature"] = temperature
 		}
 		bodyBytes, err := json.Marshal(payload)
 		if err != nil {
@@ -293,8 +325,8 @@ func (s *Service) PolishTextWithContext(text string, targetApp string, screenCon
 		return resp, nil
 	}
 
-	disableThinking := !s.shouldOmitThinking(spec.ID, model)
-	resp, err := sendPolishRequest(disableThinking)
+	mode := s.resolveThinkingMode(spec.ID, model)
+	resp, err := sendPolishRequest(mode)
 	if err != nil {
 		return PolishResult{}, err
 	}
@@ -302,9 +334,9 @@ func (s *Service) PolishTextWithContext(text string, targetApp string, screenCon
 		detail := readErrorBody(resp)
 		statusCode := resp.StatusCode
 		resp.Body.Close()
-		if disableThinking && isThinkingRejection(statusCode, detail) {
+		if mode != thinkingNone && isThinkingRejection(statusCode, detail) {
 			s.markThinkingUnsupported(spec.ID, model)
-			resp, err = sendPolishRequest(false)
+			resp, err = sendPolishRequest(thinkingNone)
 			if err != nil {
 				return PolishResult{}, err
 			}

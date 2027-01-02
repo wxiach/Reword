@@ -4,9 +4,8 @@ package osbridge
 
 import (
 	"context"
-	"errors"
 
-	"hone/internal/doubletap"
+	"reword/internal/doubletap"
 )
 
 type noopBridge struct{}
@@ -18,9 +17,13 @@ func (*noopBridge) IsAccessibilityGranted() bool                    { return tru
 func (*noopBridge) OpenAccessibilitySettings()                      {}
 func (*noopBridge) IsScreenCaptureGranted() bool                    { return true }
 func (*noopBridge) OpenScreenCaptureSettings()                      {}
-func (*noopBridge) OpenPath(string) error                           { return errors.ErrUnsupported }
 func (*noopBridge) SetDoubleTapWatcher(doubletap.Key, func()) error { return nil }
-func (*noopBridge) SmartCapture() CaptureResult                     { return CaptureResult{Reason: ReasonBridgeError} }
+func (*noopBridge) SetHoldKeyWatcher(doubletap.Key, HoldCallbacks) error {
+	return nil
+}
+func (*noopBridge) CaptureActiveTarget() *TargetWindow       { return nil }
+func (*noopBridge) IsEditableFocus(*TargetWindow) bool       { return false }
+func (*noopBridge) SmartCapture() CaptureResult              { return CaptureResult{Reason: ReasonBridgeError} }
 func (*noopBridge) CaptureWindowContext(context.Context, *TargetWindow, string) string {
 	return ""
 }

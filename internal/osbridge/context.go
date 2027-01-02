@@ -8,8 +8,17 @@ import (
 )
 
 const (
-	DefaultContextMaxRunes = 700
-	DefaultContextTimeout  = 700 // milliseconds
+	DefaultContextMaxRunes = 1400
+	DefaultContextTimeout  = 1500 // milliseconds
+)
+
+type ContextCropProfile int
+
+const (
+	CropProfileGeneral ContextCropProfile = iota
+	CropProfileIM
+	CropProfileOffice
+	CropProfileBrowser
 )
 
 // OCRLine holds a single recognized text line with normalized bounding box
@@ -32,10 +41,23 @@ type CropRect struct {
 
 var (
 	sidebarChatRe = regexp.MustCompile(`(?i)\b(wechat|weixin|wecom|wxwork|feishu|lark|dingtalk|qq|slack|discord|teams|telegram|whatsapp|messages)\b|微信|企业微信|飞书|钉钉`)
+	officeAppRe   = regexp.MustCompile(`(?i)\b(winword|excel|powerpnt|wps|et|wpp|word|powerpoint|keynote|pages|numbers)\b`)
+	browserAppRe  = regexp.MustCompile(`(?i)\b(msedge|chrome|firefox|brave|arc|safari|opera|vivaldi|antigravity|code|cursor|windsurf|notion|obsidian)\b`)
 
 	sensitiveProcessRe = regexp.MustCompile(`(?i)\b(1password|bitwarden|keepass|keepassxc|enpass|dashlane|lastpass|roboform|keychain|keychain access|windowsterminal|wt|cmd|powershell|pwsh|conhost|terminal|iterm2?|warp|alacritty|kitty|wezterm|hyper|putty|xshell|mobaxterm|finalshell|securecrt)\b`)
 	sensitiveTitleRe   = regexp.MustCompile(`(?i)\b(inprivate|incognito|private browsing|1password|bitwarden|keepass|keychain)\b|无痕|隐私浏览|钥匙串|密码管理器`)
+	bareClockRe        = regexp.MustCompile(`^\d{1,2}:\d{2}(:\d{2})?$`)
 )
+
+var uiChromeNoise = map[string]bool{
+	"文件": true, "开始": true, "插入": true, "绘图": true, "设计": true, "布局": true,
+	"引用": true, "邮件": true, "审阅": true, "视图": true, "帮助": true, "编辑": true,
+	"格式": true, "工具": true, "窗口": true, "搜索": true, "发送": true, "关闭": true,
+	"最小化": true, "最大化": true, "还原": true, "分享": true, "共享": true, "保存": true,
+	"file": true, "edit": true, "view": true, "insert": true, "format": true,
+	"tools": true, "help": true, "home": true, "layout": true, "review": true,
+	"send": true, "search": true, "share": true,
+}
 
 // IsSensitiveContextTarget returns true for apps or windows whose screen pixels
 // should never be captured for OCR context (password managers, terminals, incognito).
@@ -67,26 +89,46 @@ func IsSidebarChatApp(target *TargetWindow) bool {
 		sidebarChatRe.MatchString(target.WindowTitle)
 }
 
+// DetectContextCropProfile classifies a target window so OCR cropping skips
+// app-specific chrome (IM contact lists, Office ribbons, browser tab/side bars).
+func DetectContextCropProfile(target *TargetWindow) ContextCropProfile {
+	if target == nil {
+		return CropProfileGeneral
+	}
+	combined := target.ProcessName + " " + target.BundleID + " " + target.WindowTitle
+	if officeAppRe.MatchString(combined) {
+		return CropProfileOffice
+	}
+	if IsSidebarChatApp(target) {
+		return CropProfileIM
+	}
+	if browserAppRe.MatchString(combined) {
+		return CropProfileBrowser
+	}
+	return CropProfileGeneral
+}
+
 // ComputeContextCrop computes the sub-rectangle of a target window to capture
 // for OCR context. focusY is an optional Y offset relative to the window's top
 // edge (<= 0 if unavailable).
 func ComputeContextCrop(winW, winH int, isIM bool, focusY int) CropRect {
+	profile := CropProfileGeneral
+	if isIM {
+		profile = CropProfileIM
+	}
+	return ComputeContextCropForProfile(winW, winH, profile, focusY)
+}
+
+// ComputeContextCropForProfile computes an app-aware crop rectangle for OCR.
+func ComputeContextCropForProfile(winW, winH int, profile ContextCropProfile, focusY int) CropRect {
 	if winW < 160 || winH < 140 {
 		return CropRect{}
 	}
 
-	top := winH * 10 / 100
-	if top < 36 {
-		top = 36
-	}
-	if isIM && top > 80 {
-		top = 80
-	} else if !isIM && top > 110 {
-		top = 110
-	}
-
-	var left, right, bottom int
-	if isIM {
+	var left, top, right, bottom int
+	switch profile {
+	case CropProfileIM:
+		top = minInt(80, maxInt(36, winH*10/100))
 		// Skip the left contact list in multi-pane IM windows, but keep full
 		// width for narrow popout single-chat windows.
 		if winW >= 620 {
@@ -101,19 +143,51 @@ func ComputeContextCrop(winW, winH int, isIM bool, focusY int) CropRect {
 		if focusY > top+80 && focusY < bottom {
 			bottom = focusY - 12
 		}
-	} else {
+
+	case CropProfileOffice:
+		// Skip the tall top Ribbon toolbar (Word/Excel/PPT/WPS) and thin status bar.
+		top = minInt(220, maxInt(110, winH*20/100))
+		if top > winH/3 {
+			top = winH / 3
+		}
+		left = winW * 3 / 100
+		right = winW - winW*3/100
+		bottom = winH - maxInt(32, winH*6/100)
+		if focusY > top+80 && focusY < bottom {
+			// For Office docs, keep surrounding context slightly below the caret too.
+			below := focusY + minInt(160, winH*16/100)
+			if below < bottom {
+				bottom = below
+			}
+		}
+
+	case CropProfileBrowser:
+		// Skip browser tab + address bar or IDE top bar, and slim left nav rail on wide screens.
+		top = minInt(125, maxInt(56, winH*11/100))
+		if winW >= 1150 {
+			left = winW * 12 / 100
+		} else {
+			left = winW * 3 / 100
+		}
+		right = winW - winW*3/100
+		bottom = winH - maxInt(36, winH*8/100)
+		if focusY > top+80 && focusY < winH-20 {
+			bottom = focusY - 12
+		}
+		maxH := maxInt(420, winH*78/100)
+		if bottom-top > maxH {
+			top = bottom - maxH
+		}
+
+	default:
+		top = minInt(110, maxInt(36, winH*10/100))
 		left = winW * 3 / 100
 		right = winW - winW*3/100
 		bottom = winH - maxInt(36, winH*10/100)
 		if focusY > top+80 && focusY < winH-20 {
 			bottom = focusY - 12
 		}
-		// Cap general-window height to the ~65% closest above the input area
-		// so OCR stays fast and focused on nearby context.
-		maxH := winH * 65 / 100
-		if maxH < 320 {
-			maxH = 320
-		}
+		maxH := maxInt(400, winH*75/100)
 		if bottom-top > maxH {
 			top = bottom - maxH
 		}
@@ -140,11 +214,9 @@ func cleanOCRSpacing(s string) string {
 	for i := 0; i < len(runes); i++ {
 		r := runes[i]
 		if r == ' ' || r == '\t' {
-			// Collapse consecutive spaces.
 			if len(out) == 0 || out[len(out)-1] == ' ' {
 				continue
 			}
-			// Look ahead to next non-space rune.
 			j := i + 1
 			for j < len(runes) && (runes[j] == ' ' || runes[j] == '\t') {
 				j++
@@ -173,8 +245,8 @@ func cleanOCRSpacing(s string) string {
 
 func isCJKOrFullwidth(r rune) bool {
 	return unicode.Is(unicode.Han, r) ||
-		(r >= 0x3000 && r <= 0x303F) || // CJK symbols & punctuation
-		(r >= 0xFF00 && r <= 0xFFEF) // Fullwidth forms
+		(r >= 0x3000 && r <= 0x303F) ||
+		(r >= 0xFF00 && r <= 0xFFEF)
 }
 
 func isTightCJKPunct(r rune) bool {
@@ -183,6 +255,26 @@ func isTightCJKPunct(r rune) bool {
 		return true
 	}
 	return false
+}
+
+func isNoiseOCRLine(s string) bool {
+	if len([]rune(s)) < 2 {
+		return true
+	}
+	if bareClockRe.MatchString(s) {
+		return true
+	}
+	if uiChromeNoise[strings.ToLower(s)] {
+		return true
+	}
+	hasAlphaNumOrHan := false
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.Is(unicode.Han, r) {
+			hasAlphaNumOrHan = true
+			break
+		}
+	}
+	return !hasAlphaNumOrHan
 }
 
 func normalizeCompareKey(s string) string {
@@ -209,7 +301,7 @@ func FormatOCRContext(lines []OCRLine, isIM bool, draft string, maxRunes int) st
 	sorted := make([]OCRLine, 0, len(lines))
 	for _, ln := range lines {
 		cleaned := cleanOCRSpacing(ln.Text)
-		if len([]rune(cleaned)) < 2 {
+		if isNoiseOCRLine(cleaned) {
 			continue
 		}
 		ln.Text = cleaned
@@ -251,7 +343,12 @@ func FormatOCRContext(lines []OCRLine, isIM bool, draft string, maxRunes int) st
 		text    string
 	}
 	entries := make([]formattedEntry, 0, len(sorted))
+	var prevLine string
 	for _, ln := range sorted {
+		if ln.Text == prevLine {
+			continue
+		}
+		prevLine = ln.Text
 		speaker := ""
 		if isIM {
 			rightEdge := ln.Left + ln.Width
@@ -265,7 +362,6 @@ func FormatOCRContext(lines []OCRLine, isIM bool, draft string, maxRunes int) st
 		entries = append(entries, formattedEntry{speaker: speaker, text: ln.Text})
 	}
 
-	// Render lines and keep the most recent entries from the bottom up to maxRunes.
 	rendered := make([]string, 0, len(entries))
 	for _, e := range entries {
 		if e.speaker != "" {
@@ -281,11 +377,10 @@ func FormatOCRContext(lines []OCRLine, isIM bool, draft string, maxRunes int) st
 		lineRunes := []rune(rendered[i])
 		need := len(lineRunes)
 		if len(kept) > 0 {
-			need++ // newline
+			need++
 		}
 		if total+need > maxRunes {
 			if len(kept) == 0 {
-				// Keep the tail of the single most recent line if it exceeds maxRunes.
 				kept = append(kept, string(lineRunes[len(lineRunes)-maxRunes:]))
 			}
 			break
@@ -294,7 +389,6 @@ func FormatOCRContext(lines []OCRLine, isIM bool, draft string, maxRunes int) st
 		total += need
 	}
 
-	// Reverse kept back to chronological top-to-bottom order.
 	for i, j := 0, len(kept)-1; i < j; i, j = i+1, j-1 {
 		kept[i], kept[j] = kept[j], kept[i]
 	}
@@ -303,6 +397,13 @@ func FormatOCRContext(lines []OCRLine, isIM bool, draft string, maxRunes int) st
 
 func maxInt(a, b int) int {
 	if a > b {
+		return a
+	}
+	return b
+}
+
+func minInt(a, b int) int {
+	if a < b {
 		return a
 	}
 	return b

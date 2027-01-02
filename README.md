@@ -1,19 +1,37 @@
-# Reword (辞达)
+# Reword（辞达）
 
-![Go](https://img.shields.io/badge/Go-00ADD8?style=for-the-badge&logo=go&logoColor=white)
-[![MyGo](https://img.shields.io/badge/MyGo-D49234?style=for-the-badge)](https://github.com/egoist/mygo)
-![macOS](https://img.shields.io/badge/macOS-000000?style=for-the-badge&logo=apple&logoColor=white)
-![Windows](https://img.shields.io/badge/Windows-0078D4?style=for-the-badge&logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNiAxNiIgZmlsbD0iI2ZmZiI%2BPHBhdGggZD0iTTAgMGg3LjV2Ny41SDB6bTguNSAwSDE2djcuNUg4LjV6TTAgOC41aDcuNVYxNkgwem04LjUgMEgxNlYxNkg4LjV6Ii8%2BPC9zdmc%2B)
+桌面托盘中文文本润色与语音输入工具。在任意输入框中按下快捷键，即可就地润色文本或按住说话并自动整理粘贴，无需切换窗口。
 
-A small desktop tray app for polishing Chinese text. When you press a shortcut in any input box, it rewrites the selected text (or the whole box) and replaces it directly.
+## 主要功能
 
-## What it does
+| 场景 | Windows 默认快捷键 | macOS 默认快捷键 | 说明 |
+| --- | --- | --- | --- |
+| 文本润色 | 双击 `Alt` | 双击 `⌥` | 润色选中文本（未选中时自动全选当前输入框）并原地替换，粘贴后自动还原原剪贴板 |
+| 语音输入 | 长按 `Alt` | 长按 `⌥` | 按住说话（单次最长 60 秒，最后 10 秒倒计时提示），松开转写并润色；无输入框聚焦时自动复制到剪贴板 |
+| 取消录音 | `Esc` | `Esc` | 录音过程中随时取消，不触发转写与粘贴 |
 
-- Default shortcut is double-tap `⌥` on macOS or double-tap `Ctrl` on Windows, and you can change it in Settings.
-- Supports undoing a rewrite, viewing the last 20 edits, and restoring your previous clipboard after pasting.
-- Works with DeepSeek, OpenAI, Qwen, OpenRouter, and local Ollama.
+- **润色模型**：支持 DeepSeek、OpenAI、通义千问、OpenRouter 与本地 Ollama，按模型服务商 `/v1/models` 真实返回列表展示。
+- **语音识别**：支持 DeepSeek（整段上传，复用 DeepSeek 密钥）与火山引擎豆包大模型（WebSocket 流式）。
+- **场景与上下文**：按当前窗口自动区分聊天、AI/编程、文档办公与邮件风格；可选通过本机系统 OCR 读取当前窗口文字辅助纠错。
 
-## Notes
+## 环境要求与构建
 
-- Settings, recent history, and API keys are stored locally. Text is only sent to the AI service you choose.
-- On macOS, you need to allow Accessibility access in **System Settings → Privacy & Security → Accessibility** so the app can read the shortcut and replace text.
+- **运行环境**：Windows 10/11（使用窗口 OCR 需系统已安装中文语言包），或 macOS 13.0+。
+- **构建依赖**：Go `1.27.5+`（零 CGO）。
+- **macOS 权限**：在「系统设置 → 隐私与安全性」中开启 **辅助功能**（全局快捷键与粘贴）与 **麦克风**（语音输入）；若开启「读取当前窗口文字」，还需开启 **屏幕录制**。
+
+```pwsh
+# Windows 打包（输出 dist/Reword.exe）
+.\scripts\package-windows.ps1
+```
+
+```bash
+# macOS 打包（输出 dist/Reword.app；加 INSTALL=1 可直接安装到 /Applications）
+./scripts/package-macos.sh
+```
+
+## 数据与隐私
+
+- **本地配置与密钥**：设置与 API Key 保存在本机用户配置目录（`settings.json` 与明文 `secrets.json`，用于避免频繁触发系统钥匙串弹窗；macOS 下文件权限为 `0600`）。API Key 需由你自行申请与配置。
+- **网络外发范围**：待润色文本与语音仅发送给你选用的 AI / ASR 服务商。开启「读取当前窗口文字」后，窗口截图仅在本机通过系统 OCR 识别，不会上传图片，但识别出的上下文文字会随当前草稿一并发送给所选模型；密码管理器、终端与无痕窗口会自动跳过。
+- **本地排障日志**：`logs/recent.jsonl` 会保留最近 15 天（上限 500 条）经脱敏处理的润色记录，用于排障与防误丢；密码管理器、终端、无痕及登录/支付窗口不会写入日志。

@@ -9,17 +9,105 @@ import (
 
 	"github.com/egoist/mygo"
 
-	"hone/internal/uiapp"
+	"reword/internal/osbridge"
+	"reword/internal/store"
+	"reword/internal/uiapp"
 )
 
-func TestSettingsWindowDimensions(t *testing.T) {
-	w, h, mw, mh := settingsWindowDimensions("windows")
-	if w != 460 || h != 548 || mw != 420 || mh != 380 {
-		t.Fatalf("windows dims = (%d,%d) min (%d,%d), want (460,548) min (420,380)", w, h, mw, mh)
+func TestFormatTargetAppContext(t *testing.T) {
+	if got := formatTargetAppContext(&osbridge.TargetWindow{ProcessName: "msedge", WindowTitle: "Gmail - 写邮件"}); got != "msedge - Gmail - 写邮件" {
+		t.Fatalf("unexpected combined target label: %q", got)
 	}
-	w, h, mw, mh = settingsWindowDimensions("darwin")
-	if w != 440 || h != 508 || mw != 400 || mh != 360 {
-		t.Fatalf("darwin dims = (%d,%d) min (%d,%d), want (440,508) min (400,360)", w, h, mw, mh)
+	if got := formatTargetAppContext(&osbridge.TargetWindow{ProcessName: "Weixin", WindowTitle: "Weixin"}); got != "Weixin" {
+		t.Fatalf("duplicate title should collapse: %q", got)
+	}
+	// Sensitive windows must omit WindowTitle.
+	if got := formatTargetAppContext(&osbridge.TargetWindow{ProcessName: "msedge", WindowTitle: "密码 - InPrivate"}); got != "msedge" {
+		t.Fatalf("sensitive window title must be redacted, got %q", got)
+	}
+}
+
+func TestLogPolishDebugOptInAndZeroSecretLeak(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.New(dir, "windows", store.NewMemorySecretStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	secretKey := "sk-super-secret-do-not-leak-9999"
+	_, _ = st.UpdateAPIConfig(store.APIConfigPatch{APIKey: &secretKey})
+
+	app := &rewordApp{st: st}
+	logPath := filepath.Join(dir, "debug-polish.log")
+
+	// Default (REWORD_DEBUG_LOG unset): must NOT write anything to disk.
+	t.Setenv("REWORD_DEBUG_LOG", "")
+	normalTarget := &osbridge.TargetWindow{ProcessName: "Weixin", WindowTitle: "群"}
+	app.logPolishDebug("text", normalTarget, "Weixin - 群", "ctx", "in", "out", "deepseek-flash", 120, 450, nil)
+	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
+		t.Fatalf("debug log must not be created when REWORD_DEBUG_LOG is unset, err=%v", err)
+	}
+
+	// Enabled (REWORD_DEBUG_LOG=1): sensitive targets (password managers, terminals, payment/login) must still be skipped.
+	t.Setenv("REWORD_DEBUG_LOG", "1")
+	sensitiveTarget := &osbridge.TargetWindow{ProcessName: "msedge", WindowTitle: "银行登录 - Microsoft Edge"}
+	app.logPolishDebug("text", sensitiveTarget, "msedge", "ctx", "secret-in", "secret-out", "deepseek-flash", 10, 20, nil)
+	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
+		t.Fatalf("debug log must skip sensitive targets even when REWORD_DEBUG_LOG=1, err=%v", err)
+	}
+
+	// Enabled on normal target: writes entry with scene/timings and NEVER leaks API key.
+	docTarget := &osbridge.TargetWindow{ProcessName: "WINWORD", WindowTitle: "复盘.docx"}
+	app.logPolishDebug("voice", docTarget, "WINWORD - 复盘.docx", "上文", "原文", "结果", "deepseek-flash", 180, 620, nil)
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("expected debug log written when enabled: %v", err)
+	}
+	text := string(raw)
+	for _, want := range []string{"[voice]", "scene=doc", "model=deepseek-flash", "ocr_ms=180", "llm_ms=620", "WINWORD - 复盘.docx", "原文", "结果"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("debug log missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, secretKey) {
+		t.Fatalf("debug log leaked API key!")
+	}
+}
+
+func TestRecordRecentPolishSkipsSensitiveTargetsAndOmitsWindowTitle(t *testing.T) {
+	dir := t.TempDir()
+	rl := store.NewRecentLog(dir)
+	app := &rewordApp{recentLog: rl}
+
+	// Sensitive targets (password manager, terminal, incognito, payment/login title) must NOT be logged at all.
+	for _, tgt := range []*osbridge.TargetWindow{
+		{ProcessName: "1Password", WindowTitle: "1Password"},
+		{ProcessName: "WindowsTerminal", WindowTitle: "PowerShell"},
+		{ProcessName: "msedge", WindowTitle: "银行登录 - Microsoft Edge"},
+		{ProcessName: "chrome", WindowTitle: "Checkout - Payment"},
+	} {
+		app.recordRecentPolish("voice", tgt, formatTargetAppContext(tgt), "我的密码是 Secret999", "我的密码是 Secret999", "deepseek-flash", 0, 500, nil)
+	}
+	if _, err := os.Stat(rl.Path()); !os.IsNotExist(err) {
+		t.Fatalf("sensitive targets must never create recent.jsonl, err=%v", err)
+	}
+
+	// Normal target logs ProcessName + scene + redacted text, and NEVER stores WindowTitle (contact/doc name).
+	normal := &osbridge.TargetWindow{ProcessName: "Weixin", WindowTitle: "张经理（私聊）"}
+	app.recordRecentPolish("voice", normal, formatTargetAppContext(normal), "联系我 13800138000", "联系我 13800138000", "deepseek-flash", 100, 400, nil)
+
+	raw, err := os.ReadFile(rl.Path())
+	if err != nil {
+		t.Fatalf("expected recent.jsonl for normal target: %v", err)
+	}
+	text := string(raw)
+	if strings.Contains(text, "张经理") {
+		t.Fatalf("recent.jsonl must not store raw WindowTitle: %s", text)
+	}
+	if strings.Contains(text, "13800138000") || !strings.Contains(text, "[REDACTED_PHONE]") {
+		t.Fatalf("recent.jsonl must redact phone number: %s", text)
+	}
+	if !strings.Contains(text, `"app":"Weixin"`) || !strings.Contains(text, `"scene":"chat"`) {
+		t.Fatalf("recent.jsonl missing app/scene metadata: %s", text)
 	}
 }
 
@@ -59,6 +147,9 @@ func TestShortenHudError(t *testing.T) {
 		want string
 	}{
 		{"请先开启 macOS 辅助功能权限", "需开启辅助功能"},
+		{"请先在语音转文字中配置火山引擎 API Key", "请先配置火山密钥"},
+		{"请先在润色模型中配置 DeepSeek API Key", "请先配置 DeepSeek 密钥"},
+		{"无法打开麦克风（错误码 2），请检查音频设备", "无法打开麦克风"},
 		{"请先配置 API Key", "请先配置 API Key"},
 		{"请先获取并选择可用模型", "请先选择模型"},
 		{"HTTP 401：API Key 无效或已过期，请核对后重试。", "API Key 无效"},
@@ -121,35 +212,5 @@ func TestSelectHudDisplay(t *testing.T) {
 	got = selectHudDisplay(nil, displays, mygo.Point{X: 4500, Y: 500})
 	if got.ID != 202 {
 		t.Fatalf("expected DisplayID 202 via cursor fallback, got %d", got.ID)
-	}
-}
-
-func TestMigrateLegacyDataDir(t *testing.T) {
-	root := t.TempDir()
-	legacy := filepath.Join(root, "hone-mygo")
-	target := filepath.Join(root, "reword")
-	if err := os.MkdirAll(legacy, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.WriteFile(filepath.Join(legacy, "settings.json"), []byte(`{"theme":"dark"}`), 0o600)
-	_ = os.WriteFile(filepath.Join(legacy, "recents.json"), []byte(`[{"id":"1"}]`), 0o600)
-
-	migrateLegacyDataDir(target, legacy)
-
-	raw, err := os.ReadFile(filepath.Join(target, "settings.json"))
-	if err != nil || string(raw) != `{"theme":"dark"}` {
-		t.Fatalf("settings.json not migrated: %q err=%v", string(raw), err)
-	}
-	rawR, err := os.ReadFile(filepath.Join(target, "recents.json"))
-	if err != nil || string(rawR) != `[{"id":"1"}]` {
-		t.Fatalf("recents.json not migrated: %q err=%v", string(rawR), err)
-	}
-
-	// Calling again when target already exists must NOT overwrite newer data.
-	_ = os.WriteFile(filepath.Join(target, "settings.json"), []byte(`{"theme":"light"}`), 0o600)
-	migrateLegacyDataDir(target, legacy)
-	raw2, _ := os.ReadFile(filepath.Join(target, "settings.json"))
-	if string(raw2) != `{"theme":"light"}` {
-		t.Fatalf("migration overwrote existing target settings: %q", string(raw2))
 	}
 }

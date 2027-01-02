@@ -9,18 +9,19 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"hone/internal/providers"
+	"reword/internal/providers"
 )
 
 func TestAllSVGsSupportedByMyGo(t *testing.T) {
 	all := map[string]*ui.SVG{
 		"RewordLogo":         RewordLogo,
-		"RewordTrayTemplate": RewordTrayTemplate,
 		"ProviderDeepSeek":   ProviderDeepSeek,
 		"ProviderOpenAI":     ProviderOpenAI,
 		"ProviderQwen":       ProviderQwen,
 		"ProviderOpenRouter": ProviderOpenRouter,
 		"ProviderOllama":     ProviderOllama,
+		"ProviderVolcengine": ProviderVolcengine,
+		"Mic":                Mic,
 		"Monitor":            Monitor,
 		"Sun":                Sun,
 		"Moon":               Moon,
@@ -38,10 +39,6 @@ func TestAllSVGsSupportedByMyGo(t *testing.T) {
 		"CheckCirc":          CheckCirc,
 		"Undo":               Undo,
 		"Refresh":            Refresh,
-		"HudDone":            HudDone,
-		"HudUndo":            HudUndo,
-		"HudInfo":            HudInfo,
-		"HudError":           HudError,
 	}
 	for name, s := range all {
 		if s == nil {

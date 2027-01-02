@@ -2,20 +2,20 @@ package store
 
 import (
 	"bytes"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"hone/internal/providers"
-	"hone/internal/shortcut"
+	"reword/internal/asr"
+	"reword/internal/providers"
+	"reword/internal/shortcut"
 )
 
 type ThemePreference string
@@ -35,22 +35,25 @@ type APIConfig struct {
 	ConfiguredProviders map[providers.ProviderID]bool `json:"configuredProviders,omitempty"`
 }
 
-type Settings struct {
-	Shortcut                   string          `json:"shortcut"`
-	Theme                      ThemePreference `json:"theme"`
-	RestoreClipboardAfterPaste bool            `json:"restoreClipboardAfterPaste"`
-	ScreenContext              bool            `json:"screenContext"`
-	LaunchAtLogin              bool            `json:"launchAtLogin"`
-	OnboardingDismissed        bool            `json:"onboardingDismissed"`
-	API                        APIConfig       `json:"api"`
+type VoiceConfig struct {
+	Shortcut       string         `json:"shortcut"`
+	ProviderID     asr.ProviderID `json:"providerId"`
+	VolcResourceID string         `json:"volcResourceId"`
+	InputDeviceID  string         `json:"inputDeviceId"`
+	SoundFeedback  bool           `json:"soundFeedback"`
+	HasVolcAPIKey  bool           `json:"hasVolcApiKey"`
+	VolcAPIKeyHint string         `json:"volcApiKeyHint"`
+	HasDeepSeekKey bool           `json:"hasDeepSeekKey"`
 }
 
-type RecentRecord struct {
-	ID           string `json:"id"`
-	Timestamp    int64  `json:"timestamp"`
-	OriginalText string `json:"originalText"`
-	PolishedText string `json:"polishedText"`
-	TargetApp    string `json:"targetApp,omitempty"`
+type Settings struct {
+	Shortcut            string          `json:"shortcut"`
+	Theme               ThemePreference `json:"theme"`
+	ScreenContext       bool            `json:"screenContext"`
+	LaunchAtLogin       bool            `json:"launchAtLogin"`
+	OnboardingDismissed bool            `json:"onboardingDismissed"`
+	API                 APIConfig       `json:"api"`
+	Voice               VoiceConfig     `json:"voice"`
 }
 
 type SecretStore interface {
@@ -177,16 +180,20 @@ func (f *FileSecretStore) saveLocked() error {
 }
 
 type persistedSettings struct {
-	Shortcut                   *string              `json:"shortcut,omitempty"`
-	Theme                      ThemePreference      `json:"theme"`
-	RestoreClipboardAfterPaste *bool                `json:"restoreClipboardAfterPaste,omitempty"`
-	ScreenContext              *bool                `json:"screenContext,omitempty"`
-	LaunchAtLogin              bool                 `json:"launchAtLogin"`
-	OnboardingDismissed        bool                 `json:"onboardingDismissed"`
-	ProviderID                 providers.ProviderID `json:"providerId"`
-	Model                      string               `json:"model"`
-	ModelByProvider            map[string]string    `json:"modelByProvider,omitempty"`
-	ModelsByProvider           map[string][]string  `json:"modelsByProvider,omitempty"`
+	Shortcut            *string              `json:"shortcut,omitempty"`
+	Theme               ThemePreference      `json:"theme"`
+	ScreenContext       *bool                `json:"screenContext,omitempty"`
+	LaunchAtLogin       bool                 `json:"launchAtLogin"`
+	OnboardingDismissed bool                 `json:"onboardingDismissed"`
+	ProviderID          providers.ProviderID `json:"providerId"`
+	Model               string               `json:"model"`
+	ModelByProvider     map[string]string    `json:"modelByProvider,omitempty"`
+	ModelsByProvider    map[string][]string  `json:"modelsByProvider,omitempty"`
+	VoiceShortcut       *string              `json:"voiceShortcut,omitempty"`
+	VoiceProviderID     asr.ProviderID       `json:"voiceProviderId,omitempty"`
+	VolcResourceID      string               `json:"volcResourceId,omitempty"`
+	VoiceInputDeviceID  string               `json:"voiceInputDeviceId,omitempty"`
+	VoiceSoundFeedback  *bool                `json:"voiceSoundFeedback,omitempty"`
 }
 
 type clearedKeyBackup struct {
@@ -197,21 +204,26 @@ type clearedKeyBackup struct {
 	expiresAt  time.Time
 }
 
+type clearedVolcKeyBackup struct {
+	key       string
+	expiresAt time.Time
+}
+
 const (
-	maxRecents      = 20
 	undoKeyDuration = 5200 * time.Millisecond
 )
 
 type Store struct {
-	mu             sync.Mutex
-	dataDir        string
-	platform       string
-	secrets        SecretStore
-	settings       persistedSettings
-	recents        []RecentRecord
-	apiKeys        map[providers.ProviderID]string
-	lastClearedKey *clearedKeyBackup
-	nowFunc        func() time.Time
+	mu                 sync.Mutex
+	dataDir            string
+	platform           string
+	secrets            SecretStore
+	settings           persistedSettings
+	apiKeys            map[providers.ProviderID]string
+	volcASRKey         string
+	lastClearedKey     *clearedKeyBackup
+	lastClearedVolcKey *clearedVolcKeyBackup
+	nowFunc            func() time.Time
 }
 
 func New(dataDir, platform string, secrets SecretStore) (*Store, error) {
@@ -234,7 +246,6 @@ func New(dataDir, platform string, secrets SecretStore) (*Store, error) {
 }
 
 func (s *Store) settingsPath() string { return filepath.Join(s.dataDir, "settings.json") }
-func (s *Store) recentsPath() string  { return filepath.Join(s.dataDir, "recents.json") }
 
 // DataDir returns the active configuration directory path, ensuring it exists.
 func (s *Store) DataDir() string {
@@ -251,6 +262,8 @@ func secretKeyName(id providers.ProviderID) string {
 	return "api-key:" + string(id)
 }
 
+const volcASRSecretKeyName = "asr-key:volcengine"
+
 func backupCorruptFile(path string) {
 	backup := path + ".corrupt"
 	_ = os.Remove(backup)
@@ -258,18 +271,23 @@ func backupCorruptFile(path string) {
 }
 
 func (s *Store) load() {
-	trueVal := true
 	screenCtxDef := true
+	soundDef := true
 	defShortcut := shortcut.DefaultForPlatform(s.platform)
+	defVoiceShortcut := shortcut.DefaultVoiceForPlatform(s.platform)
 	s.settings = persistedSettings{
-		Shortcut:                   &defShortcut,
-		Theme:                      ThemeSystem,
-		RestoreClipboardAfterPaste: &trueVal,
-		ScreenContext:              &screenCtxDef,
-		ProviderID:                 providers.DefaultProviderID,
-		Model:                      "",
-		ModelByProvider:            make(map[string]string),
-		ModelsByProvider:           make(map[string][]string),
+		Shortcut:           &defShortcut,
+		Theme:              ThemeSystem,
+		ScreenContext:      &screenCtxDef,
+		ProviderID:         providers.DefaultProviderID,
+		Model:              "",
+		ModelByProvider:    make(map[string]string),
+		ModelsByProvider:   make(map[string][]string),
+		VoiceShortcut:      &defVoiceShortcut,
+		VoiceProviderID:    asr.DefaultProviderID,
+		VolcResourceID:     asr.DefaultVolcResourceID,
+		VoiceInputDeviceID: "",
+		VoiceSoundFeedback: &soundDef,
 	}
 
 	// Read secrets first so we can avoid keeping stale hardcoded model names
@@ -284,22 +302,23 @@ func (s *Store) load() {
 			log.Printf("reword store: failed to read secret for %s: %v", spec.ID, err)
 		}
 	}
+	if val, err := s.secrets.Get(volcASRSecretKeyName); err == nil {
+		s.volcASRKey = strings.TrimSpace(val)
+	} else if !errors.Is(err, ErrSecretNotFound) {
+		log.Printf("reword store: failed to read volcengine ASR secret: %v", err)
+	}
 
 	if raw, err := os.ReadFile(s.settingsPath()); err == nil {
 		raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 		var parsed persistedSettings
 		if err := json.Unmarshal(raw, &parsed); err == nil {
 			if parsed.Shortcut != nil {
-				sc := strings.TrimSpace(*parsed.Shortcut)
+				sc := shortcut.Normalize(*parsed.Shortcut)
 				s.settings.Shortcut = &sc
 			}
 			switch parsed.Theme {
 			case ThemeSystem, ThemeLight, ThemeDark:
 				s.settings.Theme = parsed.Theme
-			}
-			if parsed.RestoreClipboardAfterPaste != nil {
-				v := *parsed.RestoreClipboardAfterPaste
-				s.settings.RestoreClipboardAfterPaste = &v
 			}
 			if parsed.ScreenContext != nil {
 				v := *parsed.ScreenContext
@@ -307,6 +326,22 @@ func (s *Store) load() {
 			}
 			s.settings.LaunchAtLogin = parsed.LaunchAtLogin
 			s.settings.OnboardingDismissed = parsed.OnboardingDismissed
+
+			if parsed.VoiceShortcut != nil {
+				vsc := shortcut.Normalize(*parsed.VoiceShortcut)
+				s.settings.VoiceShortcut = &vsc
+			}
+			if asr.IsValidProvider(string(parsed.VoiceProviderID)) {
+				s.settings.VoiceProviderID = parsed.VoiceProviderID
+			}
+			if asr.IsValidVolcResource(strings.TrimSpace(parsed.VolcResourceID)) {
+				s.settings.VolcResourceID = strings.TrimSpace(parsed.VolcResourceID)
+			}
+			s.settings.VoiceInputDeviceID = strings.TrimSpace(parsed.VoiceInputDeviceID)
+			if parsed.VoiceSoundFeedback != nil {
+				v := *parsed.VoiceSoundFeedback
+				s.settings.VoiceSoundFeedback = &v
+			}
 
 			if parsed.ModelsByProvider != nil {
 				cleanModels := make(map[string][]string, len(parsed.ModelsByProvider))
@@ -381,20 +416,6 @@ func (s *Store) load() {
 			s.settings.ModelByProvider[string(s.settings.ProviderID)] = strings.TrimSpace(s.settings.Model)
 		}
 	}
-
-	if raw, err := os.ReadFile(s.recentsPath()); err == nil {
-		raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
-		var list []RecentRecord
-		if err := json.Unmarshal(raw, &list); err == nil {
-			if len(list) > maxRecents {
-				list = list[:maxRecents]
-			}
-			s.recents = list
-		} else if len(bytes.TrimSpace(raw)) > 0 {
-			log.Printf("reword store: corrupt recents.json recovered with empty history: %v", err)
-			backupCorruptFile(s.recentsPath())
-		}
-	}
 }
 
 func writeFileAtomic(path string, data []byte) error {
@@ -411,8 +432,9 @@ func writeFileAtomic(path string, data []byte) error {
 		}
 	}()
 
-	if err := f.Chmod(0o600); err != nil {
-		_ = err
+	if err := f.Chmod(0o600); err != nil && runtime.GOOS != "windows" {
+		_ = f.Close()
+		return err
 	}
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
@@ -425,14 +447,15 @@ func writeFileAtomic(path string, data []byte) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		if werr := os.WriteFile(path, data, 0o600); werr != nil {
-			return werr
+	var renameErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if renameErr = os.Rename(tmp, path); renameErr == nil {
+			cleanup = false
+			return nil
 		}
-		return nil
+		time.Sleep(15 * time.Millisecond)
 	}
-	cleanup = false
-	return nil
+	return renameErr
 }
 
 func (s *Store) saveSettingsLocked() error {
@@ -441,14 +464,6 @@ func (s *Store) saveSettingsLocked() error {
 		return err
 	}
 	return writeFileAtomic(s.settingsPath(), raw)
-}
-
-func (s *Store) saveRecentsLocked() error {
-	raw, err := json.MarshalIndent(s.recents, "", "  ")
-	if err != nil {
-		return err
-	}
-	return writeFileAtomic(s.recentsPath(), raw)
 }
 
 func (s *Store) snapshotLocked() Settings {
@@ -466,10 +481,6 @@ func (s *Store) snapshotLocked() Settings {
 			configured[p.ID] = true
 		}
 	}
-	restore := true
-	if s.settings.RestoreClipboardAfterPaste != nil {
-		restore = *s.settings.RestoreClipboardAfterPaste
-	}
 	screenCtx := true
 	if s.settings.ScreenContext != nil {
 		screenCtx = *s.settings.ScreenContext
@@ -478,13 +489,28 @@ func (s *Store) snapshotLocked() Settings {
 	if s.settings.Shortcut != nil {
 		sc = *s.settings.Shortcut
 	}
+	vsc := ""
+	if s.settings.VoiceShortcut != nil {
+		vsc = *s.settings.VoiceShortcut
+	}
+	soundFeedback := true
+	if s.settings.VoiceSoundFeedback != nil {
+		soundFeedback = *s.settings.VoiceSoundFeedback
+	}
+	voiceProvider := s.settings.VoiceProviderID
+	if !asr.IsValidProvider(string(voiceProvider)) {
+		voiceProvider = asr.DefaultProviderID
+	}
+	volcRes := s.settings.VolcResourceID
+	if !asr.IsValidVolcResource(volcRes) {
+		volcRes = asr.DefaultVolcResourceID
+	}
 	return Settings{
-		Shortcut:                   sc,
-		Theme:                      s.settings.Theme,
-		RestoreClipboardAfterPaste: restore,
-		ScreenContext:              screenCtx,
-		LaunchAtLogin:              s.settings.LaunchAtLogin,
-		OnboardingDismissed:        s.settings.OnboardingDismissed,
+		Shortcut:            sc,
+		Theme:               s.settings.Theme,
+		ScreenContext:       screenCtx,
+		LaunchAtLogin:       s.settings.LaunchAtLogin,
+		OnboardingDismissed: s.settings.OnboardingDismissed,
 		API: APIConfig{
 			ProviderID:          spec.ID,
 			Model:               model,
@@ -492,6 +518,16 @@ func (s *Store) snapshotLocked() Settings {
 			HasAPIKey:           key != "",
 			APIKeyHint:          providers.MaskAPIKey(key),
 			ConfiguredProviders: configured,
+		},
+		Voice: VoiceConfig{
+			Shortcut:       vsc,
+			ProviderID:     voiceProvider,
+			VolcResourceID: volcRes,
+			InputDeviceID:  s.settings.VoiceInputDeviceID,
+			SoundFeedback:  soundFeedback,
+			HasVolcAPIKey:  s.volcASRKey != "",
+			VolcAPIKeyHint: providers.MaskAPIKey(s.volcASRKey),
+			HasDeepSeekKey: strings.TrimSpace(s.apiKeys[providers.ProviderDeepSeek]) != "",
 		},
 	}
 }
@@ -526,19 +562,18 @@ func (s *Store) GetModelsForProvider(providerID providers.ProviderID) []string {
 }
 
 type SettingsPatch struct {
-	Shortcut                   *string
-	Theme                      *ThemePreference
-	RestoreClipboardAfterPaste *bool
-	ScreenContext              *bool
-	LaunchAtLogin              *bool
-	OnboardingDismissed        *bool
+	Shortcut            *string
+	Theme               *ThemePreference
+	ScreenContext       *bool
+	LaunchAtLogin       *bool
+	OnboardingDismissed *bool
 }
 
 func (s *Store) UpdateSettings(patch SettingsPatch) (Settings, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if patch.Shortcut != nil {
-		sc := strings.TrimSpace(*patch.Shortcut)
+		sc := shortcut.Normalize(*patch.Shortcut)
 		s.settings.Shortcut = &sc
 	}
 	if patch.Theme != nil {
@@ -546,10 +581,6 @@ func (s *Store) UpdateSettings(patch SettingsPatch) (Settings, error) {
 		case ThemeSystem, ThemeLight, ThemeDark:
 			s.settings.Theme = *patch.Theme
 		}
-	}
-	if patch.RestoreClipboardAfterPaste != nil {
-		v := *patch.RestoreClipboardAfterPaste
-		s.settings.RestoreClipboardAfterPaste = &v
 	}
 	if patch.ScreenContext != nil {
 		v := *patch.ScreenContext
@@ -763,37 +794,83 @@ func (s *Store) GetAPIKey(providerID providers.ProviderID) string {
 	return s.apiKeys[providerID]
 }
 
-func (s *Store) AddRecent(originalText, polishedText, targetApp string) RecentRecord {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var idBytes [6]byte
-	_, _ = rand.Read(idBytes[:])
-	rec := RecentRecord{
-		ID:           hex.EncodeToString(idBytes[:]),
-		Timestamp:    s.nowFunc().UnixMilli(),
-		OriginalText: originalText,
-		PolishedText: polishedText,
-		TargetApp:    targetApp,
-	}
-	s.recents = append([]RecentRecord{rec}, s.recents...)
-	if len(s.recents) > maxRecents {
-		s.recents = s.recents[:maxRecents]
-	}
-	_ = s.saveRecentsLocked()
-	return rec
+type VoiceConfigPatch struct {
+	Shortcut       *string
+	ProviderID     *asr.ProviderID
+	VolcResourceID *string
+	InputDeviceID  *string
+	SoundFeedback  *bool
 }
 
-func (s *Store) GetRecents() []RecentRecord {
+func (s *Store) UpdateVoiceConfig(patch VoiceConfigPatch) (Settings, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]RecentRecord, len(s.recents))
-	copy(out, s.recents)
-	return out
+	if patch.Shortcut != nil {
+		sc := shortcut.Normalize(*patch.Shortcut)
+		s.settings.VoiceShortcut = &sc
+	}
+	if patch.ProviderID != nil && asr.IsValidProvider(string(*patch.ProviderID)) {
+		s.settings.VoiceProviderID = *patch.ProviderID
+	}
+	if patch.VolcResourceID != nil && asr.IsValidVolcResource(strings.TrimSpace(*patch.VolcResourceID)) {
+		s.settings.VolcResourceID = strings.TrimSpace(*patch.VolcResourceID)
+	}
+	if patch.InputDeviceID != nil {
+		s.settings.VoiceInputDeviceID = strings.TrimSpace(*patch.InputDeviceID)
+	}
+	if patch.SoundFeedback != nil {
+		v := *patch.SoundFeedback
+		s.settings.VoiceSoundFeedback = &v
+	}
+	if err := s.saveSettingsLocked(); err != nil {
+		return s.snapshotLocked(), err
+	}
+	return s.snapshotLocked(), nil
 }
 
-func (s *Store) ClearRecents() error {
+func (s *Store) GetVolcAPIKey() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.recents = nil
-	return s.saveRecentsLocked()
+	return s.volcASRKey
+}
+
+func (s *Store) SaveVolcAPIKey(rawKey string) (Settings, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	trimmed := strings.TrimSpace(rawKey)
+	if trimmed == "" {
+		if err := s.secrets.Delete(volcASRSecretKeyName); err != nil && !errors.Is(err, ErrSecretNotFound) {
+			return s.snapshotLocked(), err
+		}
+		if s.volcASRKey != "" {
+			s.lastClearedVolcKey = &clearedVolcKeyBackup{
+				key:       s.volcASRKey,
+				expiresAt: s.nowFunc().Add(undoKeyDuration),
+			}
+		}
+		s.volcASRKey = ""
+		return s.snapshotLocked(), nil
+	}
+	if err := s.secrets.Set(volcASRSecretKeyName, trimmed); err != nil {
+		return s.snapshotLocked(), err
+	}
+	s.volcASRKey = trimmed
+	s.lastClearedVolcKey = nil
+	return s.snapshotLocked(), nil
+}
+
+func (s *Store) UndoClearVolcAPIKey() (Settings, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lastClearedVolcKey == nil || s.nowFunc().After(s.lastClearedVolcKey.expiresAt) {
+		s.lastClearedVolcKey = nil
+		return s.snapshotLocked(), false, nil
+	}
+	backup := s.lastClearedVolcKey
+	if err := s.secrets.Set(volcASRSecretKeyName, backup.key); err != nil {
+		return s.snapshotLocked(), false, err
+	}
+	s.lastClearedVolcKey = nil
+	s.volcASRKey = backup.key
+	return s.snapshotLocked(), true, nil
 }

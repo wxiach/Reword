@@ -4,7 +4,6 @@ package osbridge
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -16,7 +15,7 @@ import (
 
 	"github.com/egoist/mygo"
 
-	"hone/internal/doubletap"
+	"reword/internal/doubletap"
 )
 
 var (
@@ -119,6 +118,10 @@ const (
 	vkKeyC = 0x43
 	vkKeyV = 0x56
 	vkKeyZ = 0x5A
+
+	vkEscape = 0x1B
+	vkF1     = 0x70
+	vkF12    = 0x7B
 )
 
 type winPoint struct {
@@ -200,18 +203,29 @@ type hookStartResult struct {
 	hhk uintptr
 }
 
+type winHoldSignal struct {
+	gen    uint64
+	action doubletap.HoldAction
+	armID  uint64
+	delay  int64
+}
+
 // Package-level WH_KEYBOARD_LL callback (allocated once to never leak syscall callbacks).
 var (
 	hookLifecycleMu sync.Mutex
 	hookThreadID    uint32
 	hookDone        chan struct{}
 	hookHandle      atomic.Uintptr
-	hookMode        atomic.Int32 // 0=off, 1=ctrl, 2=alt, 3=shift, 4=meta
+	hookActive      atomic.Bool
 	hookTriggerCh   = make(chan uint64, 8)
+	hookHoldCh      = make(chan winHoldSignal, 16)
 
-	hookDetectorMu sync.Mutex
-	hookDetector   *doubletap.Detector
-	hookGen        uint64
+	hookDetectorMu   sync.Mutex
+	hookDetector     *doubletap.Detector
+	hookGen          uint64
+	hookHoldDetector *doubletap.HoldDetector
+	hookHoldKey      doubletap.Key
+	hookHoldGen      uint64
 
 	hookCallbackOnce sync.Once
 	hookCallbackPtr  uintptr
@@ -361,22 +375,45 @@ func physicalPointToDIP(px, py int, displays []displayMetrics, fallbackDPI int) 
 
 func vkToDoubleTapKey(vk uint32) doubletap.Key {
 	switch vk {
-	case vkControl, vkLControl, vkRControl:
+	case vkLControl:
+		return doubletap.KeyLCtrl
+	case vkRControl:
+		return doubletap.KeyRCtrl
+	case vkControl:
 		return doubletap.KeyCtrl
-	case vkMenu, vkLMenu, vkRMenu:
+	case vkLMenu:
+		return doubletap.KeyLAlt
+	case vkRMenu:
+		return doubletap.KeyRAlt
+	case vkMenu:
 		return doubletap.KeyAlt
-	case vkShift, vkLShift, vkRShift:
+	case vkLShift:
+		return doubletap.KeyLShift
+	case vkRShift:
+		return doubletap.KeyRShift
+	case vkShift:
 		return doubletap.KeyShift
-	case vkLWin, vkRWin:
-		return doubletap.KeyMeta
+	case vkLWin:
+		return doubletap.KeyLMeta
+	case vkRWin:
+		return doubletap.KeyRMeta
+	case vkEscape:
+		return doubletap.KeyEsc
 	default:
+		if vk >= vkF1 && vk <= vkF12 {
+			fKeys := [...]doubletap.Key{
+				doubletap.KeyF1, doubletap.KeyF2, doubletap.KeyF3, doubletap.KeyF4,
+				doubletap.KeyF5, doubletap.KeyF6, doubletap.KeyF7, doubletap.KeyF8,
+				doubletap.KeyF9, doubletap.KeyF10, doubletap.KeyF11, doubletap.KeyF12,
+			}
+			return fKeys[vk-vkF1]
+		}
 		return doubletap.KeyOther
 	}
 }
 
 func llKeyboardProc(nCode int, wParam uintptr, lParam uintptr) uintptr {
-	mode := hookMode.Load()
-	if nCode >= 0 && mode > 0 && lParam != 0 {
+	if nCode >= 0 && hookActive.Load() && lParam != 0 {
 		msg := uint32(wParam)
 		isDown := msg == wmKeyDown || msg == wmSysKeyDown
 		isUp := msg == wmKeyUp || msg == wmSysKeyUp
@@ -388,22 +425,38 @@ func llKeyboardProc(nCode int, wParam uintptr, lParam uintptr) uintptr {
 				evType = doubletap.EventUp
 			}
 			nowMs := time.Since(hookBootTime).Milliseconds()
+			ev := doubletap.Event{
+				Key:      vkToDoubleTapKey(kb.VkCode),
+				Type:     evType,
+				NowMs:    nowMs,
+				Injected: injected,
+			}
 			hookDetectorMu.Lock()
 			det := hookDetector
 			gen := hookGen
 			triggered := false
 			if det != nil {
-				triggered = det.OnKeyEvent(doubletap.Event{
-					Key:      vkToDoubleTapKey(kb.VkCode),
-					Type:     evType,
-					NowMs:    nowMs,
-					Injected: injected,
-				})
+				triggered = det.OnKeyEvent(ev)
+			}
+			hdet := hookHoldDetector
+			hgen := hookHoldGen
+			holdAct := doubletap.HoldActionNone
+			var armID uint64
+			var holdDelay int64
+			if hdet != nil {
+				holdAct, armID = hdet.OnKeyEvent(ev)
+				holdDelay = hdet.HoldDelayMs()
 			}
 			hookDetectorMu.Unlock()
 			if triggered {
 				select {
 				case hookTriggerCh <- gen:
+				default:
+				}
+			}
+			if holdAct != doubletap.HoldActionNone {
+				select {
+				case hookHoldCh <- winHoldSignal{gen: hgen, action: holdAct, armID: armID, delay: holdDelay}:
 				default:
 				}
 			}
@@ -414,12 +467,15 @@ func llKeyboardProc(nCode int, wParam uintptr, lParam uintptr) uintptr {
 }
 
 type win32Bridge struct {
-	mu          sync.Mutex
-	onTrigger   func()
-	activeGen   uint64
-	emitterDone chan struct{}
-	disposed    bool
-	clip        clipboardRestorer
+	mu            sync.Mutex
+	onTrigger     func()
+	activeGen     uint64
+	holdCallbacks HoldCallbacks
+	activeHoldGen uint64
+	armTimer      *time.Timer
+	emitterDone   chan struct{}
+	disposed      bool
+	clip          clipboardRestorer
 }
 
 func New() Bridge {
@@ -445,7 +501,80 @@ func (b *win32Bridge) emitterLoop() {
 			if cb != nil {
 				go cb()
 			}
+		case sig := <-hookHoldCh:
+			b.handleHoldSignal(sig)
 		}
+	}
+}
+
+func (b *win32Bridge) handleHoldSignal(sig winHoldSignal) {
+	b.mu.Lock()
+	if b.disposed || sig.gen != b.activeHoldGen {
+		b.mu.Unlock()
+		return
+	}
+	if b.armTimer != nil {
+		b.armTimer.Stop()
+		b.armTimer = nil
+	}
+	cbs := b.holdCallbacks
+	switch sig.action {
+	case doubletap.HoldActionArm:
+		delay := time.Duration(sig.delay) * time.Millisecond
+		if delay <= 0 {
+			delay = time.Duration(doubletap.DefaultHoldDelayMs) * time.Millisecond
+		}
+		gen := sig.gen
+		armID := sig.armID
+		b.armTimer = time.AfterFunc(delay, func() {
+			hookDetectorMu.Lock()
+			started := false
+			var holdKey doubletap.Key
+			if hookHoldDetector != nil && hookHoldGen == gen {
+				started = hookHoldDetector.OnArmFired(armID) == doubletap.HoldActionStart
+				holdKey = hookHoldKey
+			}
+			hookDetectorMu.Unlock()
+			if !started {
+				return
+			}
+			// Mask Alt/Win while still held so releasing it after speaking won't activate the app menu bar or Start menu.
+			switch holdKey {
+			case doubletap.KeyAlt, doubletap.KeyLAlt, doubletap.KeyRAlt,
+				doubletap.KeyMeta, doubletap.KeyLMeta, doubletap.KeyRMeta:
+				sendInputs([]winInput{makeKeyInput(vkMenuMask, false), makeKeyInput(vkMenuMask, true)})
+			}
+			b.mu.Lock()
+			var fn func()
+			if !b.disposed && b.activeHoldGen == gen {
+				fn = b.holdCallbacks.OnStart
+			}
+			b.mu.Unlock()
+			if fn != nil {
+				go fn()
+			}
+		})
+		b.mu.Unlock()
+		if cbs.OnArm != nil {
+			go cbs.OnArm()
+		}
+	case doubletap.HoldActionDisarm:
+		b.mu.Unlock()
+		if cbs.OnDisarm != nil {
+			go cbs.OnDisarm()
+		}
+	case doubletap.HoldActionEnd:
+		b.mu.Unlock()
+		if cbs.OnEnd != nil {
+			go cbs.OnEnd()
+		}
+	case doubletap.HoldActionCancel:
+		b.mu.Unlock()
+		if cbs.OnCancel != nil {
+			go cbs.OnCancel()
+		}
+	default:
+		b.mu.Unlock()
 	}
 }
 
@@ -507,7 +636,7 @@ func startHookThread() bool {
 // stopHookThread stops the hook thread and removes WH_KEYBOARD_LL cleanly.
 // Caller must hold hookLifecycleMu.
 func stopHookThread() {
-	hookMode.Store(0)
+	hookActive.Store(false)
 	tid := hookThreadID
 	done := hookDone
 	hookThreadID = 0
@@ -524,7 +653,25 @@ func stopHookThread() {
 	}
 }
 
-func (b *win32Bridge) Warmup() {}
+func syncHookThreadLocked() error {
+	hookDetectorMu.Lock()
+	need := hookDetector != nil || hookHoldDetector != nil
+	hookDetectorMu.Unlock()
+	if !need {
+		stopHookThread()
+		return nil
+	}
+	if !startHookThread() {
+		hookActive.Store(false)
+		return syscall.EINVAL
+	}
+	hookActive.Store(true)
+	return nil
+}
+
+func (b *win32Bridge) Warmup() {
+	warmupWinOCR()
+}
 
 func (b *win32Bridge) Dispose() {
 	b.mu.Lock()
@@ -535,6 +682,12 @@ func (b *win32Bridge) Dispose() {
 	b.disposed = true
 	b.onTrigger = nil
 	b.activeGen = 0
+	b.holdCallbacks = HoldCallbacks{}
+	b.activeHoldGen = 0
+	if b.armTimer != nil {
+		b.armTimer.Stop()
+		b.armTimer = nil
+	}
 	close(b.emitterDone)
 	b.mu.Unlock()
 
@@ -542,6 +695,9 @@ func (b *win32Bridge) Dispose() {
 	hookDetectorMu.Lock()
 	hookGen++
 	hookDetector = nil
+	hookHoldGen++
+	hookHoldDetector = nil
+	hookHoldKey = ""
 	hookDetectorMu.Unlock()
 	stopHookThread()
 	hookLifecycleMu.Unlock()
@@ -551,19 +707,6 @@ func (b *win32Bridge) Dispose() {
 
 func (b *win32Bridge) IsAccessibilityGranted() bool { return true }
 func (b *win32Bridge) OpenAccessibilitySettings()   {}
-
-func (b *win32Bridge) OpenPath(path string) error {
-	clean, err := sanitizeOpenPath(path)
-	if err != nil {
-		return err
-	}
-	cmd := exec.Command("explorer.exe", clean)
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	go func() { _ = cmd.Wait() }()
-	return nil
-}
 
 func (b *win32Bridge) SetDoubleTapWatcher(key doubletap.Key, onTrigger func()) error {
 	hookLifecycleMu.Lock()
@@ -576,24 +719,12 @@ func (b *win32Bridge) SetDoubleTapWatcher(key doubletap.Key, onTrigger func()) e
 	}
 	b.mu.Unlock()
 
-	var mode int32
-	switch key {
-	case doubletap.KeyCtrl:
-		mode = 1
-	case doubletap.KeyAlt:
-		mode = 2
-	case doubletap.KeyShift:
-		mode = 3
-	case doubletap.KeyMeta:
-		mode = 4
-	default:
-		mode = 0
-	}
+	valid := key != "" && key != doubletap.KeyOther && key != doubletap.KeyEsc
 
 	hookDetectorMu.Lock()
 	hookGen++
 	gen := hookGen
-	if mode == 0 {
+	if !valid {
 		hookDetector = nil
 	} else {
 		hookDetector = doubletap.NewDetector(key, doubletap.DefaultTiming)
@@ -605,16 +736,44 @@ func (b *win32Bridge) SetDoubleTapWatcher(key doubletap.Key, onTrigger func()) e
 	b.activeGen = gen
 	b.mu.Unlock()
 
-	if mode == 0 {
-		stopHookThread()
+	return syncHookThreadLocked()
+}
+
+func (b *win32Bridge) SetHoldKeyWatcher(key doubletap.Key, cb HoldCallbacks) error {
+	hookLifecycleMu.Lock()
+	defer hookLifecycleMu.Unlock()
+
+	b.mu.Lock()
+	if b.disposed {
+		b.mu.Unlock()
 		return nil
 	}
-	if !startHookThread() {
-		hookMode.Store(0)
-		return syscall.EINVAL
+	if b.armTimer != nil {
+		b.armTimer.Stop()
+		b.armTimer = nil
 	}
-	hookMode.Store(mode)
-	return nil
+	b.mu.Unlock()
+
+	valid := key != "" && key != doubletap.KeyOther && key != doubletap.KeyEsc
+
+	hookDetectorMu.Lock()
+	hookHoldGen++
+	gen := hookHoldGen
+	if !valid {
+		hookHoldDetector = nil
+		hookHoldKey = ""
+	} else {
+		hookHoldDetector = doubletap.NewHoldDetector(key, doubletap.DefaultHoldDelayMs)
+		hookHoldKey = key
+	}
+	hookDetectorMu.Unlock()
+
+	b.mu.Lock()
+	b.holdCallbacks = cb
+	b.activeHoldGen = gen
+	b.mu.Unlock()
+
+	return syncHookThreadLocked()
 }
 
 func getWindowText(hwnd uintptr) string {
@@ -800,6 +959,50 @@ func waitClipboardChange(beforeSeq uint32, maxMs int) bool {
 		}
 	}
 	return false
+}
+
+func (b *win32Bridge) CaptureActiveTarget() *TargetWindow {
+	hwnd, _, _ := procGetForegroundWindow.Call()
+	if hwnd == 0 {
+		return nil
+	}
+	var pid uint32
+	procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	if int(pid) == os.Getpid() {
+		return nil
+	}
+	procName := getProcessName(pid)
+	title := getWindowText(hwnd)
+	cls := getClassName(hwnd)
+
+	hMon, _, _ := procMonitorFromWindow.Call(hwnd, monitorDefaultNearest)
+	var px, py int
+	var rc winRect
+	if r, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rc))); r != 0 && (rc.Right-rc.Left) > 100 {
+		px = int((rc.Left + rc.Right) / 2)
+		py = int(rc.Bottom - 26)
+	} else {
+		var pt winPoint
+		procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+		px, py = int(pt.X), int(pt.Y)
+		if hMon == 0 {
+			packed := uintptr(uint32(pt.X)) | uintptr(uint32(pt.Y))<<32
+			hMon, _, _ = procMonitorFromPoint.Call(packed, monitorDefaultNearest)
+		}
+	}
+	anchorX, anchorY := physicalPointToDIP(px, py, enumDisplayMetrics(), getWindowDPI(hwnd))
+
+	return &TargetWindow{
+		Platform:    "windows",
+		HWND:        hwnd,
+		PID:         int(pid),
+		ProcessName: procName,
+		WindowTitle: title,
+		WindowClass: cls,
+		DisplayID:   int64(hMon),
+		AnchorX:     anchorX,
+		AnchorY:     anchorY,
+	}
 }
 
 func (b *win32Bridge) SmartCapture() CaptureResult {

@@ -1,4 +1,4 @@
-module hone
+module reword
 
 go 1.27.5
 
@@ -9,6 +9,7 @@ require (
 
 require (
 	github.com/go-text/typesetting v0.3.5 // indirect
+	github.com/gorilla/websocket v1.5.3 // indirect
 	golang.org/x/image v0.46.0 // indirect
 	golang.org/x/net v0.59.0 // indirect
 	golang.org/x/text v0.43.0 // indirect

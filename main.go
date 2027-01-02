@@ -19,14 +19,17 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
-	"hone/internal/doubletap"
-	"hone/internal/icons"
-	"hone/internal/llm"
-	"hone/internal/osbridge"
-	"hone/internal/providers"
-	"hone/internal/shortcut"
-	"hone/internal/store"
-	"hone/internal/uiapp"
+	"reword/internal/asr"
+	"reword/internal/audio"
+	"reword/internal/doubletap"
+	"reword/internal/icons"
+	"reword/internal/llm"
+	"reword/internal/osbridge"
+	"reword/internal/presets"
+	"reword/internal/providers"
+	"reword/internal/shortcut"
+	"reword/internal/store"
+	"reword/internal/uiapp"
 )
 
 const (
@@ -34,17 +37,17 @@ const (
 	autoSelectAllMaxLines = 40
 
 	settingsWinDefaultWidth  = 460
-	settingsWinDefaultHeight = 548
+	settingsWinDefaultHeight = 524
 	settingsWinMinWidth      = 420
 	settingsWinMinHeight     = 380
 
 	settingsMacDefaultWidth  = 440
-	settingsMacDefaultHeight = 508
+	settingsMacDefaultHeight = 510
 	settingsMacMinWidth      = 400
 	settingsMacMinHeight     = 360
 
 	winHudWinWidth  = 520
-	winHudWinHeight = 76
+	winHudWinHeight = 84
 	macHudWinWidth  = 520
 	macHudWinHeight = 88
 	hudBottomOffset = 24
@@ -58,7 +61,7 @@ func settingsWindowDimensions(platform string) (defW, defH, minW, minH int) {
 }
 
 var (
-	appVersion     = "1.0.0"
+	appVersion     = "0.1.0"
 	settingsErrRe  = regexp.MustCompile(`(?i)API Key|HTTP 401|HTTP 402|HTTP 403|HTTP 404|配置|余额|额度|无权访问|模型暂不可用|切换其他模型|模型设置|可用模型|选择可用模型`)
 	httpPrefixRe   = regexp.MustCompile(`(?i)^HTTP\s+\d+\s*[：:]\s*`)
 	reqFailPrefRe  = regexp.MustCompile(`^请求失败[：:]\s*`)
@@ -80,6 +83,12 @@ func shortenHudError(msg string) string {
 		return "请求失败"
 	}
 	switch {
+	case strings.Contains(trimmed, "火山引擎 API Key") || strings.Contains(trimmed, "火山引擎 语音 API Key"):
+		return "请先配置火山密钥"
+	case strings.Contains(trimmed, "DeepSeek API Key"):
+		return "请先配置 DeepSeek 密钥"
+	case strings.Contains(trimmed, "麦克风"):
+		return "无法打开麦克风"
 	case strings.Contains(trimmed, "辅助功能"):
 		return "需开启辅助功能"
 	case strings.Contains(trimmed, "请先配置 API Key") || strings.Contains(trimmed, "请先填写 API Key"):
@@ -128,27 +137,9 @@ func formatSecretError(err error) string {
 	return "保存失败：" + err.Error()
 }
 
-func migrateLegacyDataDir(newDir, legacyDir string) {
-	if newDir == "" || legacyDir == "" || newDir == legacyDir {
-		return
-	}
-	if _, err := os.Stat(newDir); err == nil {
-		return
-	}
-	info, err := os.Stat(legacyDir)
-	if err != nil || !info.IsDir() {
-		return
-	}
-	if err := os.MkdirAll(newDir, 0o700); err != nil {
-		return
-	}
-	for _, name := range []string{"settings.json", "recents.json", "secrets.json"} {
-		src := filepath.Join(legacyDir, name)
-		data, err := os.ReadFile(src)
-		if err != nil {
-			continue
-		}
-		_ = os.WriteFile(filepath.Join(newDir, name), data, 0o600)
+func logStoreErr(op string, err error) {
+	if err != nil {
+		log.Printf("reword store %s failed: %v", op, err)
 	}
 }
 
@@ -208,14 +199,159 @@ func selectHudDisplay(anchor *hudAnchor, displays []mygo.Display, cursor mygo.Po
 	return best
 }
 
-type honeApp struct {
+type appFlowKind uint8
+
+const (
+	flowIdle appFlowKind = iota
+	flowTextPolish
+	flowVoice
+)
+
+type asyncKeyFlow struct {
+	mu          sync.Mutex
+	commitGen   uint64
+	cancelFn    context.CancelFunc
+	noticeGen   uint64
+	noticeTimer *time.Timer
+	savedGen    uint64
+	savedTimer  *time.Timer
+}
+
+func (f *asyncKeyFlow) begin() (uint64, context.Context) {
+	ctx, cancel := context.WithCancel(context.Background())
+	f.mu.Lock()
+	prev := f.cancelFn
+	f.cancelFn = cancel
+	f.commitGen++
+	gen := f.commitGen
+	f.mu.Unlock()
+	if prev != nil {
+		prev()
+	}
+	return gen, ctx
+}
+
+func (f *asyncKeyFlow) cancel() {
+	f.mu.Lock()
+	prev := f.cancelFn
+	f.cancelFn = nil
+	f.commitGen++
+	f.mu.Unlock()
+	if prev != nil {
+		prev()
+	}
+}
+
+func (f *asyncKeyFlow) isCurrent(gen uint64) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.commitGen == gen
+}
+
+func (f *asyncKeyFlow) clearNotice(editor *uiapp.KeyEditor) {
+	f.mu.Lock()
+	if f.noticeTimer != nil {
+		f.noticeTimer.Stop()
+		f.noticeTimer = nil
+	}
+	f.noticeGen++
+	f.mu.Unlock()
+	if editor != nil {
+		editor.Notice = nil
+	}
+}
+
+func (f *asyncKeyFlow) showNotice(win *mygo.Window, editor *uiapp.KeyEditor, text string, isErr bool, canUndo bool, dur time.Duration) {
+	f.mu.Lock()
+	if f.noticeTimer != nil {
+		f.noticeTimer.Stop()
+	}
+	f.noticeGen++
+	gen := f.noticeGen
+	f.noticeTimer = time.AfterFunc(dur, func() {
+		if win != nil {
+			win.Update(func() {
+				f.mu.Lock()
+				current := f.noticeGen == gen
+				f.mu.Unlock()
+				if current && editor != nil {
+					editor.Notice = nil
+				}
+			})
+		}
+	})
+	f.mu.Unlock()
+	if editor != nil {
+		editor.Notice = &uiapp.KeyNotice{
+			Text:       text,
+			IsError:    isErr,
+			CanUndoKey: canUndo,
+		}
+	}
+}
+
+func (f *asyncKeyFlow) clearSavedFlash(editor *uiapp.KeyEditor) {
+	f.mu.Lock()
+	if f.savedTimer != nil {
+		f.savedTimer.Stop()
+		f.savedTimer = nil
+	}
+	f.savedGen++
+	f.mu.Unlock()
+	if editor != nil {
+		editor.JustSaved = false
+	}
+}
+
+func (f *asyncKeyFlow) flashSaved(win *mygo.Window, editor *uiapp.KeyEditor) {
+	f.mu.Lock()
+	if f.savedTimer != nil {
+		f.savedTimer.Stop()
+	}
+	f.savedGen++
+	gen := f.savedGen
+	f.savedTimer = time.AfterFunc(1800*time.Millisecond, func() {
+		if win != nil {
+			win.Update(func() {
+				f.mu.Lock()
+				current := f.savedGen == gen
+				f.mu.Unlock()
+				if current && editor != nil {
+					editor.JustSaved = false
+				}
+			})
+		}
+	})
+	f.mu.Unlock()
+	if editor != nil {
+		editor.JustSaved = true
+	}
+}
+
+func (f *asyncKeyFlow) stopTimers() {
+	f.mu.Lock()
+	if f.noticeTimer != nil {
+		f.noticeTimer.Stop()
+		f.noticeTimer = nil
+	}
+	f.noticeGen++
+	if f.savedTimer != nil {
+		f.savedTimer.Stop()
+		f.savedTimer = nil
+	}
+	f.savedGen++
+	f.mu.Unlock()
+}
+
+type rewordApp struct {
 	platform   string // "windows" or "darwin" (can be overridden in preview mode)
 	preview    previewConfig
 	previewDir string
 
-	st     *store.Store
-	llmSvc *llm.Service
-	bridge osbridge.Bridge
+	st        *store.Store
+	recentLog *store.RecentLog
+	llmSvc    *llm.Service
+	bridge    osbridge.Bridge
 
 	tray         *mygo.Tray
 	settingsWin  *mygo.Window
@@ -226,38 +362,39 @@ type honeApp struct {
 
 	quitting atomic.Bool
 
+	apiKeyFlow  asyncKeyFlow
+	volcKeyFlow asyncKeyFlow
+
 	mu               sync.Mutex
-	runningFlow      bool
+	flowKind         appFlowKind
 	activeFlowID     uint64
 	lastFailed       *lastFailedCapture
+	lastFailedVoice  *lastFailedVoice
+	activeVoice      *activeVoiceSession
+	voicePreRoll     *voicePreRoll
+	micMonitor       audio.Session
+	micMonitorActive bool
 	fetchedProviders map[providers.ProviderID]bool
 	fetchGen         map[providers.ProviderID]uint64
-	keyCommitGen     uint64
-	verifyCancel     context.CancelFunc
 	activeShortcut   string
+	activeVoiceKey   string
 	hudHovered       bool
 	hudPendingHide   bool
 	hudAutoHideTimer *time.Timer
 	hudExitTimer     *time.Timer
 	hudAutoHideGen   uint64
-	noticeTimer      *time.Timer
-	noticeGen        uint64
-	savedFlashTimer  *time.Timer
-	savedFlashGen    uint64
-	copiedFlashTimer *time.Timer
-	copiedFlashGen   uint64
 	lastHudAnchor    *hudAnchor
 }
 
 type previewConfig struct {
 	enabled       bool
 	mode          string // "settings" | "hud"
-	page          string // "settings" | "model" | "about"
+	page          string // "settings" | "model" | "voice" | "about"
 	platform      string // "windows" | "darwin"
 	theme         string // "light" | "dark"
 	width         int    // optional settings window content width override in preview
 	height        int    // optional settings window content height override in preview
-	dropdown      string // "" | "model" | "shortcut" | "provider"
+	dropdown      string // "" | "model"
 	provider      string // "" | "deepseek" | "openai" | "qwen" | "openrouter" | "ollama"
 	notice        string // "" | "saved" | "cleared" | custom text
 	verifyError   string
@@ -266,7 +403,7 @@ type previewConfig struct {
 	noKey         bool
 	fetching      bool
 	emptyModels   bool
-	hudKind       string // "polishing" | "done" | "error" | "undone" | "info"
+	hudKind       string // "polishing" | "done" | "error" | "info"
 	hudMessage    string
 	hudAction     string
 	capturePath   string
@@ -282,7 +419,7 @@ func main() {
 	flag.StringVar(&pv.theme, "preview-theme", "", "override theme: light or dark")
 	flag.IntVar(&pv.width, "preview-width", 0, "override settings window width in preview (0 = platform default)")
 	flag.IntVar(&pv.height, "preview-height", 0, "override settings window height in preview (0 = platform default)")
-	flag.StringVar(&pv.dropdown, "preview-dropdown", "", "open dropdown in preview: model, shortcut, or provider")
+	flag.StringVar(&pv.dropdown, "preview-dropdown", "", "open dropdown in preview: model")
 	flag.StringVar(&pv.provider, "preview-provider", "", "override provider in preview: deepseek, openai, qwen, openrouter, ollama")
 	flag.StringVar(&pv.notice, "preview-notice", "", "show inline key notice in preview: saved, cleared, or custom text")
 	flag.StringVar(&pv.verifyError, "preview-verify-error", "", "show verifyError + force-save in preview")
@@ -323,7 +460,7 @@ func main() {
 		effectivePlatform = pv.platform
 	}
 
-	app := &honeApp{
+	app := &rewordApp{
 		platform:         effectivePlatform,
 		preview:          pv,
 		fetchedProviders: make(map[providers.ProviderID]bool),
@@ -364,7 +501,11 @@ func main() {
 
 	mygo.App.OnBeforeQuit(func(_ *mygo.QuitEvent) {
 		app.quitting.Store(true)
-		app.cancelKeyCommit()
+		app.apiKeyFlow.cancel()
+		app.volcKeyFlow.cancel()
+		app.stopMicMonitor()
+		app.abortActiveVoice()
+		audio.UnduckOtherApps()
 		app.stopAllTimers()
 		app.llmSvc.CancelActive()
 		mygo.GlobalShortcut.UnregisterAll()
@@ -394,7 +535,7 @@ func main() {
 	}
 }
 
-func (a *honeApp) initCore() error {
+func (a *rewordApp) initCore() error {
 	var dataDir string
 	var secrets store.SecretStore
 
@@ -409,15 +550,12 @@ func (a *honeApp) initCore() error {
 	} else {
 		if custom := os.Getenv("REWORD_DATA_DIR"); custom != "" {
 			dataDir = custom
-		} else if legacyCustom := os.Getenv("HONE_DATA_DIR"); legacyCustom != "" {
-			dataDir = legacyCustom
 		} else {
 			cfgDir, err := os.UserConfigDir()
 			if err != nil {
 				cfgDir = "."
 			}
 			dataDir = filepath.Join(cfgDir, "reword")
-			migrateLegacyDataDir(dataDir, filepath.Join(cfgDir, "hone-mygo"))
 		}
 		secrets = store.NewFileSecretStore(filepath.Join(dataDir, "secrets.json"))
 	}
@@ -427,35 +565,41 @@ func (a *honeApp) initCore() error {
 		return err
 	}
 	a.st = st
+	if !a.preview.enabled {
+		a.recentLog = store.NewRecentLog(st.DataDir())
+	}
 
 	if a.preview.enabled {
 		pid := providers.DefaultProviderID
 		if a.preview.provider != "" && providers.IsValid(a.preview.provider) {
 			pid = providers.ProviderID(a.preview.provider)
-			_, _ = a.st.UpdateAPIConfig(store.APIConfigPatch{ProviderID: &pid})
+			_, err = a.st.UpdateAPIConfig(store.APIConfigPatch{ProviderID: &pid})
+			logStoreErr("preview provider", err)
 		}
 		spec := providers.Get(pid)
 		if spec.RequiresKey && !a.preview.noKey && a.preview.verifyError == "" {
 			sampleKey := "sk-4f8899aabbccddeec96f"
-			_, _ = a.st.UpdateAPIConfig(store.APIConfigPatch{APIKey: &sampleKey})
+			_, err = a.st.UpdateAPIConfig(store.APIConfigPatch{APIKey: &sampleKey})
+			logStoreErr("preview key", err)
 		}
 		if !a.preview.noKey && !a.preview.fetching && !a.preview.emptyModels && a.preview.verifyError == "" {
-			_, _ = a.st.UpdateProviderModels(pid, previewSampleModels(pid))
+			_, err = a.st.UpdateProviderModels(pid, previewSampleModels(pid))
+			logStoreErr("preview models", err)
 		}
 		if a.preview.theme == "light" {
 			th := store.ThemeLight
-			_, _ = a.st.UpdateSettings(store.SettingsPatch{Theme: &th})
+			_, err = a.st.UpdateSettings(store.SettingsPatch{Theme: &th})
+			logStoreErr("preview theme", err)
 		} else if a.preview.theme == "dark" {
 			th := store.ThemeDark
-			_, _ = a.st.UpdateSettings(store.SettingsPatch{Theme: &th})
+			_, err = a.st.UpdateSettings(store.SettingsPatch{Theme: &th})
+			logStoreErr("preview theme", err)
 		}
 	}
 
 	var opts []llm.Option
 	if override := os.Getenv("REWORD_TEST_BASE_URL"); override != "" {
 		opts = append(opts, llm.WithBaseURLOverride(override))
-	} else if legacyOverride := os.Getenv("HONE_TEST_BASE_URL"); legacyOverride != "" {
-		opts = append(opts, llm.WithBaseURLOverride(legacyOverride))
 	}
 	a.llmSvc = llm.NewService(a.st, opts...)
 	if !a.preview.enabled {
@@ -464,7 +608,7 @@ func (a *honeApp) initCore() error {
 	return nil
 }
 
-func (a *honeApp) onReady() {
+func (a *rewordApp) onReady() {
 	mygo.Theme.OnUpdated(func() {
 		a.syncResolvedTheme()
 	})
@@ -484,7 +628,22 @@ func (a *honeApp) onReady() {
 	a.syncResolvedTheme()
 
 	cfg := a.st.GetSettings()
-	a.applyShortcut(cfg.Shortcut)
+	a.applyShortcuts(cfg.Shortcut, cfg.Voice.Shortcut)
+	audio.SetDuckStateDir(a.st.DataDir())
+	go func() {
+		audio.RecoverDuckedApps()
+		audio.WarmupTones()
+	}()
+	if a.recentLog != nil {
+		go func() {
+			if err := a.recentLog.Prune(); err != nil {
+				log.Printf("reword recent log prune failed: %v", err)
+			}
+		}()
+	}
+	if a.bridge != nil {
+		go a.bridge.Warmup()
+	}
 
 	// Open Settings once on first launch when API key is not configured yet.
 	if !cfg.OnboardingDismissed && !cfg.API.HasAPIKey {
@@ -492,7 +651,7 @@ func (a *honeApp) onReady() {
 	}
 }
 
-func (a *honeApp) runPreview() {
+func (a *rewordApp) runPreview() {
 	if a.preview.mode == "hud" {
 		a.createHudWindow()
 		a.syncResolvedTheme()
@@ -529,20 +688,20 @@ func (a *honeApp) runPreview() {
 
 	switch a.preview.notice {
 	case "saved":
-		a.settingsCtrl.JustSavedKey = true
-		a.settingsCtrl.Notice = &uiapp.KeyNotice{Text: "已保存"}
+		a.settingsCtrl.APIKey.JustSaved = true
+		a.settingsCtrl.APIKey.Notice = &uiapp.KeyNotice{Text: "已保存"}
 	case "cleared":
-		a.settingsCtrl.Notice = &uiapp.KeyNotice{Text: "已清除", CanUndoKey: true}
+		a.settingsCtrl.APIKey.Notice = &uiapp.KeyNotice{Text: "已清除", CanUndoKey: true}
 	default:
 		if a.preview.notice != "" {
-			a.settingsCtrl.Notice = &uiapp.KeyNotice{Text: a.preview.notice}
+			a.settingsCtrl.APIKey.Notice = &uiapp.KeyNotice{Text: a.preview.notice}
 		}
 	}
 
 	if a.preview.verifyError != "" {
-		a.settingsCtrl.VerifyError = a.preview.verifyError
-		a.settingsCtrl.KeyDraft = "sk-invalid-key-preview"
-		a.settingsCtrl.KeyDirty = true
+		a.settingsCtrl.APIKey.Mode = uiapp.KeyEditorEditing
+		a.settingsCtrl.APIKey.VerifyError = a.preview.verifyError
+		a.settingsCtrl.APIKey.Draft = "sk-invalid-key-preview"
 	}
 
 	if a.preview.fetching {
@@ -554,21 +713,17 @@ func (a *honeApp) runPreview() {
 		a.settingsCtrl.OpenAbout(false)
 	case "model":
 		a.settingsCtrl.OpenModel(false)
+	case "voice":
+		a.settingsCtrl.OpenVoice(false)
 	}
 
 	if a.preview.recording {
 		a.settingsCtrl.SetRecording(true)
 	}
 
-	switch a.preview.dropdown {
-	case "model":
+	if a.preview.dropdown == "model" {
 		a.settingsCtrl.OpenModel(false)
 		a.settingsCtrl.ModelMenuOpen = true
-	case "shortcut":
-		a.settingsCtrl.ShortcutMenuOpen = true
-	case "provider":
-		a.settingsCtrl.OpenModel(false)
-		a.settingsCtrl.ProviderMenuOpen = true
 	}
 
 	a.settingsWin.Show()
@@ -588,7 +743,7 @@ func (a *honeApp) runPreview() {
 	}
 }
 
-func (a *honeApp) stopAllTimers() {
+func (a *rewordApp) stopAllTimers() {
 	a.mu.Lock()
 	if a.hudAutoHideTimer != nil {
 		a.hudAutoHideTimer.Stop()
@@ -599,27 +754,14 @@ func (a *honeApp) stopAllTimers() {
 		a.hudExitTimer = nil
 	}
 	a.hudAutoHideGen++
-	if a.noticeTimer != nil {
-		a.noticeTimer.Stop()
-		a.noticeTimer = nil
-	}
-	a.noticeGen++
-	if a.savedFlashTimer != nil {
-		a.savedFlashTimer.Stop()
-		a.savedFlashTimer = nil
-	}
-	a.savedFlashGen++
-	if a.copiedFlashTimer != nil {
-		a.copiedFlashTimer.Stop()
-		a.copiedFlashTimer = nil
-	}
-	a.copiedFlashGen++
 	a.mu.Unlock()
+	a.apiKeyFlow.stopTimers()
+	a.volcKeyFlow.stopTimers()
 }
 
 // ==================== Theme Sync ====================
 
-func (a *honeApp) applyThemeSource(pref store.ThemePreference) {
+func (a *rewordApp) applyThemeSource(pref store.ThemePreference) {
 	switch pref {
 	case store.ThemeLight:
 		mygo.Theme.SetSource(mygo.ThemeLight)
@@ -630,7 +772,7 @@ func (a *honeApp) applyThemeSource(pref store.ThemePreference) {
 	}
 }
 
-func (a *honeApp) isDarkResolved() bool {
+func (a *rewordApp) isDarkResolved() bool {
 	if a.preview.enabled {
 		if a.preview.theme == "dark" {
 			return true
@@ -642,7 +784,7 @@ func (a *honeApp) isDarkResolved() bool {
 	return mygo.Theme.IsDark()
 }
 
-func (a *honeApp) syncResolvedTheme() {
+func (a *rewordApp) syncResolvedTheme() {
 	dark := a.isDarkResolved()
 	if a.settingsCtrl != nil {
 		a.settingsCtrl.Dark = dark
@@ -665,7 +807,7 @@ func (a *honeApp) syncResolvedTheme() {
 
 // ==================== Tray ====================
 
-func (a *honeApp) initTray() {
+func (a *rewordApp) initTray() {
 	tray, err := mygo.NewTray(mygo.TrayOptions{
 		ID:             "reword-main-tray",
 		Icon:           icons.TrayIconPNG(),
@@ -682,57 +824,29 @@ func (a *honeApp) initTray() {
 		// so only register OnClick for opening Settings on primary left-click.
 		tray.OnClick(func() { a.showSettingsWindow(false) })
 	}
-	a.refreshTrayMenu()
-}
-
-func (a *honeApp) refreshTrayMenu() {
-	if a.tray == nil {
-		return
-	}
-	cfg := a.st.GetSettings()
-
-	spec := providers.Get(cfg.API.ProviderID)
-	modelLabel := strings.TrimSpace(cfg.API.Model)
-	if spec.RequiresKey && !cfg.API.HasAPIKey {
-		modelLabel = "未配密钥"
-	} else if modelLabel == "" {
-		modelLabel = "未选择模型"
-	}
-	scText := shortcut.FormatDisplay(cfg.Shortcut, a.platform)
-
-	menu := mygo.NewMenu([]*mygo.MenuItem{
-		{Label: "快捷键：" + scText, Disabled: true},
-		{Label: "模型：" + modelLabel, Disabled: true},
-		mygo.Separator(),
-		{
-			Label: "最近记录",
-			Click: func(*mygo.MenuItem, *mygo.Window) { a.showRecentsWindow() },
-		},
+	tray.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
 		{
 			Label: "设置",
 			Click: func(*mygo.MenuItem, *mygo.Window) { a.showSettingsWindow(false) },
 		},
 		mygo.Separator(),
 		{
-			Label: "关于辞达",
-			Click: func(*mygo.MenuItem, *mygo.Window) { a.showAboutWindow() },
-		},
-		{
 			Label: "退出辞达",
 			Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() },
 		},
-	})
-	a.tray.SetMenu(menu)
+	}))
 }
 
 // ==================== Settings Window ====================
 
-func (a *honeApp) createSettingsWindow() {
+func (a *rewordApp) createSettingsWindow() {
 	cfg := a.st.GetSettings()
 	ctrl := uiapp.NewSettingsController(a.platform, cfg)
 	ctrl.Version = appVersion
 	ctrl.Dark = a.isDarkResolved()
-	ctrl.Recents = a.st.GetRecents()
+	if !a.preview.enabled {
+		ctrl.InputDevices = audio.ListInputDevices()
+	}
 	if a.bridge != nil {
 		ctrl.AccessibilityGranted = a.bridge.IsAccessibilityGranted()
 		ctrl.ScreenCaptureGranted = a.bridge.IsScreenCaptureGranted()
@@ -742,12 +856,21 @@ func (a *honeApp) createSettingsWindow() {
 
 	ctrl.Callbacks = uiapp.SettingsCallbacks{
 		OnShortcutChange: func(acc string) {
-			updated, _ := a.st.UpdateSettings(store.SettingsPatch{Shortcut: &acc})
+			updated, err := a.st.UpdateSettings(store.SettingsPatch{Shortcut: &acc})
+			logStoreErr("update shortcut", err)
 			ctrl.Settings = updated
 			if !a.preview.enabled {
-				a.applyShortcut(acc)
+				a.applyShortcuts(updated.Shortcut, updated.Voice.Shortcut)
 			}
-			a.refreshTrayMenu()
+			a.settingsWin.Invalidate()
+		},
+		OnVoiceShortcutChange: func(acc string) {
+			updated, err := a.st.UpdateVoiceConfig(store.VoiceConfigPatch{Shortcut: &acc})
+			logStoreErr("update voice shortcut", err)
+			ctrl.Settings = updated
+			if !a.preview.enabled {
+				a.applyShortcuts(updated.Shortcut, updated.Voice.Shortcut)
+			}
 			a.settingsWin.Invalidate()
 		},
 		OnRecordingChange: func(recording bool) {
@@ -757,22 +880,112 @@ func (a *honeApp) createSettingsWindow() {
 			if recording {
 				a.suspendShortcuts()
 			} else {
-				a.applyShortcut(a.st.GetSettings().Shortcut)
+				cur := a.st.GetSettings()
+				a.applyShortcuts(cur.Shortcut, cur.Voice.Shortcut)
+			}
+		},
+		OnVoiceProviderChange: func(id asr.ProviderID) {
+			a.volcKeyFlow.cancel()
+			a.volcKeyFlow.clearNotice(&ctrl.VolcKey)
+			a.volcKeyFlow.clearSavedFlash(&ctrl.VolcKey)
+			updated, err := a.st.UpdateVoiceConfig(store.VoiceConfigPatch{ProviderID: &id})
+			logStoreErr("update voice provider", err)
+			ctrl.Settings = updated
+			ctrl.VolcKey.VerifyError = ""
+			ctrl.DeepSeekASRStatus = ""
+			ctrl.DeepSeekASRError = false
+			ctrl.ResetVolcKeyEditor()
+			a.settingsWin.Invalidate()
+		},
+		OnVolcResourceChange: func(resID string) {
+			updated, err := a.st.UpdateVoiceConfig(store.VoiceConfigPatch{VolcResourceID: &resID})
+			logStoreErr("update volc resource", err)
+			ctrl.Settings = updated
+			a.settingsWin.Invalidate()
+		},
+		OnCommitVolcAPIKey: func(rawKey string, skipVerify bool) {
+			a.commitVolcKeyAsync(rawKey, skipVerify)
+		},
+		OnClearVolcAPIKey: func() {
+			a.volcKeyFlow.cancel()
+			a.volcKeyFlow.clearSavedFlash(&ctrl.VolcKey)
+			updated, err := a.st.SaveVolcAPIKey("")
+			if err != nil {
+				ctrl.VolcKey.FailVerify(formatSecretError(err))
+				a.settingsWin.Invalidate()
+				return
+			}
+			ctrl.Settings = updated
+			ctrl.ResetVolcKeyEditor()
+			ctrl.VolcKey.VerifyError = ""
+			a.volcKeyFlow.showNotice(a.settingsWin, &ctrl.VolcKey, "已清除", false, true, 5200*time.Millisecond)
+			a.settingsWin.Invalidate()
+		},
+		OnUndoClearVolcAPIKey: func() {
+			a.volcKeyFlow.cancel()
+			updated, restored, err := a.st.UndoClearVolcAPIKey()
+			if err != nil {
+				a.volcKeyFlow.showNotice(a.settingsWin, &ctrl.VolcKey, formatSecretError(err), true, false, 3600*time.Millisecond)
+				a.settingsWin.Invalidate()
+				return
+			}
+			if restored {
+				ctrl.Settings = updated
+				ctrl.VolcKey.VerifyError = ""
+				a.volcKeyFlow.showNotice(a.settingsWin, &ctrl.VolcKey, "已恢复", false, false, 2400*time.Millisecond)
+				a.settingsWin.Invalidate()
+			}
+		},
+		OnRevealVolcAPIKey: func() string {
+			return a.st.GetVolcAPIKey()
+		},
+		OnTestDeepSeekASR: func() {
+			a.testDeepSeekASRAsync()
+		},
+		OnVoiceDeviceChange: func(devID string) {
+			updated, err := a.st.UpdateVoiceConfig(store.VoiceConfigPatch{InputDeviceID: &devID})
+			logStoreErr("update voice device", err)
+			ctrl.Settings = updated
+			if !a.preview.enabled && ctrl.Page == uiapp.PageVoice {
+				a.restartMicMonitor()
+			}
+			a.settingsWin.Invalidate()
+		},
+		OnRefreshVoiceDevices: func() {
+			if a.preview.enabled {
+				return
+			}
+			ctrl.InputDevices = audio.ListInputDevices()
+			a.settingsWin.Invalidate()
+		},
+		OnVoiceSoundChange: func(v bool) {
+			updated, err := a.st.UpdateVoiceConfig(store.VoiceConfigPatch{SoundFeedback: &v})
+			logStoreErr("update voice sound", err)
+			ctrl.Settings = updated
+			a.settingsWin.Invalidate()
+		},
+		OnVoicePageActive: func(active bool) {
+			if a.preview.enabled {
+				return
+			}
+			if active {
+				ctrl.InputDevices = audio.ListInputDevices()
+				a.startMicMonitor()
+			} else {
+				a.stopMicMonitor()
 			}
 		},
 		OnProviderChange: func(next providers.ProviderID) {
-			a.cancelKeyCommit()
-			a.clearKeyNotice()
-			a.clearSavedFlash()
+			a.apiKeyFlow.cancel()
+			a.apiKeyFlow.clearNotice(&ctrl.APIKey)
+			a.apiKeyFlow.clearSavedFlash(&ctrl.APIKey)
 			spec := providers.Get(next)
-			// Omit Model so store.UpdateAPIConfig restores per-provider ModelByProvider
-			// & ModelsByProvider memory cleanly (empty for unconfigured providers).
-			updated, _ := a.st.UpdateAPIConfig(store.APIConfigPatch{
+			updated, err := a.st.UpdateAPIConfig(store.APIConfigPatch{
 				ProviderID: &next,
 			})
+			logStoreErr("update provider", err)
 			ctrl.Settings = updated
-			ctrl.VerifyingKey = false
-			ctrl.VerifyError = ""
+			ctrl.APIKey.VerifyError = ""
 			ctrl.FetchingModels = false
 			ctrl.ResetKeyEditor()
 			if !spec.RequiresKey || updated.API.HasAPIKey {
@@ -782,17 +995,16 @@ func (a *honeApp) createSettingsWindow() {
 				}
 				go a.refreshModelsSilently(next, true, showSpin)
 			}
-			a.refreshTrayMenu()
 			a.settingsWin.Invalidate()
 		},
 		OnModelChange: func(model string) {
 			pid := ctrl.Settings.API.ProviderID
-			updated, _ := a.st.UpdateAPIConfig(store.APIConfigPatch{
+			updated, err := a.st.UpdateAPIConfig(store.APIConfigPatch{
 				ProviderID: &pid,
 				Model:      &model,
 			})
+			logStoreErr("update model", err)
 			ctrl.Settings = updated
-			a.refreshTrayMenu()
 			a.settingsWin.Invalidate()
 		},
 		OnModelDropdownOpen: func(pid providers.ProviderID) {
@@ -813,43 +1025,39 @@ func (a *honeApp) createSettingsWindow() {
 			a.commitAPIKeyAsync(pid, model, rawKey, skipVerify)
 		},
 		OnClearAPIKey: func(pid providers.ProviderID) {
-			a.cancelKeyCommit()
-			a.clearSavedFlash()
+			a.apiKeyFlow.cancel()
+			a.apiKeyFlow.clearSavedFlash(&ctrl.APIKey)
 			a.invalidateModelFetch(pid)
 			updated, err := a.st.SaveAPIKeyForProvider(pid, "")
 			if err != nil {
-				ctrl.VerifyingKey = false
-				ctrl.VerifyError = formatSecretError(err)
+				ctrl.APIKey.FailVerify(formatSecretError(err))
 				a.settingsWin.Invalidate()
 				return
 			}
 			ctrl.Settings = updated
 			ctrl.ResetKeyEditor()
-			ctrl.VerifyingKey = false
 			ctrl.FetchingModels = false
-			ctrl.VerifyError = ""
+			ctrl.APIKey.VerifyError = ""
 			delete(ctrl.RemoteModels, pid)
-			a.showKeyNotice("已清除", false, true, 5200*time.Millisecond)
-			a.refreshTrayMenu()
+			a.apiKeyFlow.showNotice(a.settingsWin, &ctrl.APIKey, "已清除", false, true, 5200*time.Millisecond)
 			a.settingsWin.Invalidate()
 		},
 		OnUndoClearAPIKey: func() {
-			a.cancelKeyCommit()
+			a.apiKeyFlow.cancel()
 			updated, restored, err := a.st.UndoClearAPIKey()
 			if err != nil {
-				a.showKeyNotice(formatSecretError(err), true, false, 3600*time.Millisecond)
+				a.apiKeyFlow.showNotice(a.settingsWin, &ctrl.APIKey, formatSecretError(err), true, false, 3600*time.Millisecond)
 				a.settingsWin.Invalidate()
 				return
 			}
 			if restored {
 				ctrl.Settings = updated
-				ctrl.VerifyError = ""
+				ctrl.APIKey.VerifyError = ""
 				pid := updated.API.ProviderID
 				if len(updated.API.Models) > 0 {
 					ctrl.RemoteModels[pid] = updated.API.Models
 				}
-				a.showKeyNotice("已恢复", false, false, 2400*time.Millisecond)
-				a.refreshTrayMenu()
+				a.apiKeyFlow.showNotice(a.settingsWin, &ctrl.APIKey, "已恢复", false, false, 2400*time.Millisecond)
 				a.settingsWin.Invalidate()
 				if !providers.Get(pid).RequiresKey || updated.API.HasAPIKey {
 					go a.refreshModelsSilently(pid, true, len(updated.API.Models) == 0)
@@ -860,18 +1068,15 @@ func (a *honeApp) createSettingsWindow() {
 			return a.st.GetAPIKey(pid)
 		},
 		OnThemeChange: func(theme store.ThemePreference) {
-			updated, _ := a.st.UpdateSettings(store.SettingsPatch{Theme: &theme})
+			updated, err := a.st.UpdateSettings(store.SettingsPatch{Theme: &theme})
+			logStoreErr("update theme", err)
 			ctrl.Settings = updated
 			a.applyThemeSource(theme)
 			a.syncResolvedTheme()
 		},
-		OnRestoreClipChange: func(v bool) {
-			updated, _ := a.st.UpdateSettings(store.SettingsPatch{RestoreClipboardAfterPaste: &v})
-			ctrl.Settings = updated
-			a.settingsWin.Invalidate()
-		},
 		OnScreenContextChange: func(v bool) {
-			updated, _ := a.st.UpdateSettings(store.SettingsPatch{ScreenContext: &v})
+			updated, err := a.st.UpdateSettings(store.SettingsPatch{ScreenContext: &v})
+			logStoreErr("update screen context", err)
 			ctrl.Settings = updated
 			if a.bridge != nil {
 				ctrl.ScreenCaptureGranted = a.bridge.IsScreenCaptureGranted()
@@ -891,47 +1096,12 @@ func (a *honeApp) createSettingsWindow() {
 				a.bridge.OpenScreenCaptureSettings()
 			}
 		},
-		OnCopyRecent: func(key string, text string) {
-			mygo.Clipboard.WriteText(text)
-			a.mu.Lock()
-			if a.copiedFlashTimer != nil {
-				a.copiedFlashTimer.Stop()
-			}
-			a.copiedFlashGen++
-			gen := a.copiedFlashGen
-			a.copiedFlashTimer = time.AfterFunc(1400*time.Millisecond, func() {
-				if a.quitting.Load() {
-					return
-				}
-				mygo.RunOnMain(func() {
-					a.mu.Lock()
-					ok := a.copiedFlashGen == gen
-					a.mu.Unlock()
-					if ok && a.settingsCtrl != nil && a.settingsCtrl.CopiedRecentKey == key {
-						a.settingsCtrl.CopiedRecentKey = ""
-						if a.settingsWin != nil {
-							a.settingsWin.Invalidate()
-						}
-					}
-				})
-			})
-			a.mu.Unlock()
-			if a.settingsWin != nil {
-				a.settingsWin.Invalidate()
-			}
-		},
-		OnClearRecents: func() {
-			_ = a.st.ClearRecents()
-			ctrl.Recents = nil
-			ctrl.CopiedRecentKey = ""
-			if a.settingsWin != nil {
-				a.settingsWin.Invalidate()
-			}
-		},
 		OnHideWindow: func() {
 			if a.settingsCtrl != nil {
 				a.settingsCtrl.SetRecording(false)
+				a.settingsCtrl.SetVoiceRecording(false)
 			}
+			a.stopMicMonitor()
 			if a.settingsWin != nil {
 				a.settingsWin.Hide()
 			}
@@ -997,17 +1167,20 @@ func (a *honeApp) createSettingsWindow() {
 		}
 		e.PreventDefault()
 		a.settingsCtrl.SetRecording(false)
+		a.settingsCtrl.SetVoiceRecording(false)
+		a.stopMicMonitor()
 		a.settingsWin.Hide()
 		if !a.st.GetSettings().OnboardingDismissed {
 			t := true
-			_, _ = a.st.UpdateSettings(store.SettingsPatch{OnboardingDismissed: &t})
+			_, err := a.st.UpdateSettings(store.SettingsPatch{OnboardingDismissed: &t})
+			logStoreErr("dismiss onboarding", err)
 		}
 	})
 }
 
 // refreshSystemStatusInSettings re-checks macOS Accessibility permission (auto-restarting
 // any double-tap watcher that was waiting on permission) and OS LaunchAtLogin state.
-func (a *honeApp) refreshSystemStatusInSettings() {
+func (a *rewordApp) refreshSystemStatusInSettings() {
 	if a.settingsCtrl == nil {
 		return
 	}
@@ -1017,8 +1190,9 @@ func (a *honeApp) refreshSystemStatusInSettings() {
 		if granted != a.settingsCtrl.AccessibilityGranted {
 			a.settingsCtrl.AccessibilityGranted = granted
 			changed = true
-			if granted && !a.settingsCtrl.ShortcutStatus.Registered {
-				a.applyShortcut(a.st.GetSettings().Shortcut)
+			if granted && (!a.settingsCtrl.ShortcutStatus.Registered || !a.settingsCtrl.VoiceShortcutStatus.Registered) {
+				cur := a.st.GetSettings()
+				a.applyShortcuts(cur.Shortcut, cur.Voice.Shortcut)
 			}
 		}
 		screenGranted := a.bridge.IsScreenCaptureGranted()
@@ -1035,7 +1209,7 @@ func (a *honeApp) refreshSystemStatusInSettings() {
 	}
 }
 
-func (a *honeApp) showSettingsWindow(focusKey bool) {
+func (a *rewordApp) showSettingsWindow(focusKey bool) {
 	if a.settingsWin == nil || a.settingsCtrl == nil {
 		return
 	}
@@ -1044,7 +1218,6 @@ func (a *honeApp) showSettingsWindow(focusKey bool) {
 			a.refreshSystemStatusInSettings()
 		}
 		a.settingsCtrl.Settings = a.st.GetSettings()
-		a.settingsCtrl.Recents = a.st.GetRecents()
 		if focusKey {
 			a.settingsCtrl.OpenModel(true)
 			a.settingsCtrl.FocusAPIKey()
@@ -1068,53 +1241,7 @@ func (a *honeApp) showSettingsWindow(focusKey bool) {
 	})
 }
 
-func (a *honeApp) showAboutWindow() {
-	if a.settingsWin == nil || a.settingsCtrl == nil {
-		return
-	}
-	mygo.RunOnMain(func() {
-		if !a.preview.enabled {
-			a.refreshSystemStatusInSettings()
-		}
-		a.settingsCtrl.Settings = a.st.GetSettings()
-		a.settingsCtrl.Recents = a.st.GetRecents()
-		a.settingsCtrl.OpenAbout(true)
-		a.settingsWin.Show()
-		a.settingsWin.Focus()
-		a.settingsWin.Invalidate()
-	})
-}
-
-func (a *honeApp) showRecentsWindow() {
-	if a.settingsWin == nil || a.settingsCtrl == nil {
-		return
-	}
-	mygo.RunOnMain(func() {
-		a.settingsCtrl.Settings = a.st.GetSettings()
-		a.settingsCtrl.Recents = a.st.GetRecents()
-		a.settingsCtrl.OpenRecents(true)
-		a.settingsWin.Show()
-		a.settingsWin.Focus()
-		a.settingsWin.Invalidate()
-	})
-}
-
-func (a *honeApp) syncRecentsInSettings() {
-	if a.settingsCtrl == nil {
-		return
-	}
-	recents := a.st.GetRecents()
-	mygo.RunOnMain(func() {
-		if a.settingsCtrl != nil {
-			a.settingsCtrl.Recents = recents
-			if a.settingsWin != nil {
-				a.settingsWin.Invalidate()
-			}
-		}
-	})
-}
-
-func (a *honeApp) syncLaunchAtLoginFromOS() bool {
+func (a *rewordApp) syncLaunchAtLoginFromOS() bool {
 	if a.preview.enabled {
 		return false
 	}
@@ -1123,15 +1250,15 @@ func (a *honeApp) syncLaunchAtLoginFromOS() bool {
 	if actual == cfg.LaunchAtLogin {
 		return false
 	}
-	updated, _ := a.st.UpdateSettings(store.SettingsPatch{LaunchAtLogin: &actual})
+	updated, err := a.st.UpdateSettings(store.SettingsPatch{LaunchAtLogin: &actual})
+	logStoreErr("sync launch at login", err)
 	if a.settingsCtrl != nil {
 		a.settingsCtrl.Settings = updated
 	}
-	a.refreshTrayMenu()
 	return true
 }
 
-func (a *honeApp) setLaunchAtLogin(enabled bool) {
+func (a *rewordApp) setLaunchAtLogin(enabled bool) {
 	effective := enabled
 	if !a.preview.enabled {
 		if err := mygo.App.SetOpenAtLogin(enabled); err != nil {
@@ -1139,103 +1266,17 @@ func (a *honeApp) setLaunchAtLogin(enabled bool) {
 			effective = mygo.App.OpenAtLogin()
 		}
 	}
-	updated, _ := a.st.UpdateSettings(store.SettingsPatch{LaunchAtLogin: &effective})
+	updated, err := a.st.UpdateSettings(store.SettingsPatch{LaunchAtLogin: &effective})
+	logStoreErr("set launch at login", err)
 	if a.settingsCtrl != nil {
 		a.settingsCtrl.Settings = updated
 	}
 	if a.settingsWin != nil {
 		a.settingsWin.Invalidate()
 	}
-	a.refreshTrayMenu()
 }
 
-func (a *honeApp) clearKeyNotice() {
-	a.mu.Lock()
-	if a.noticeTimer != nil {
-		a.noticeTimer.Stop()
-		a.noticeTimer = nil
-	}
-	a.noticeGen++
-	a.mu.Unlock()
-	if a.settingsCtrl != nil {
-		a.settingsCtrl.Notice = nil
-	}
-}
-
-func (a *honeApp) showKeyNotice(text string, isErr bool, canUndo bool, dur time.Duration) {
-	a.mu.Lock()
-	if a.noticeTimer != nil {
-		a.noticeTimer.Stop()
-	}
-	a.noticeGen++
-	gen := a.noticeGen
-	a.noticeTimer = time.AfterFunc(dur, func() {
-		if a.settingsWin != nil {
-			a.settingsWin.Update(func() {
-				a.mu.Lock()
-				current := a.noticeGen == gen
-				a.mu.Unlock()
-				if current {
-					a.settingsCtrl.Notice = nil
-				}
-			})
-		}
-	})
-	a.mu.Unlock()
-
-	if a.settingsCtrl != nil {
-		a.settingsCtrl.Notice = &uiapp.KeyNotice{
-			Text:       text,
-			IsError:    isErr,
-			CanUndoKey: canUndo,
-		}
-	}
-}
-
-func (a *honeApp) clearSavedFlash() {
-	a.mu.Lock()
-	if a.savedFlashTimer != nil {
-		a.savedFlashTimer.Stop()
-		a.savedFlashTimer = nil
-	}
-	a.savedFlashGen++
-	if a.copiedFlashTimer != nil {
-		a.copiedFlashTimer.Stop()
-		a.copiedFlashTimer = nil
-	}
-	a.copiedFlashGen++
-	a.mu.Unlock()
-	if a.settingsCtrl != nil {
-		a.settingsCtrl.JustSavedKey = false
-	}
-}
-
-func (a *honeApp) flashKeySaved() {
-	a.mu.Lock()
-	if a.savedFlashTimer != nil {
-		a.savedFlashTimer.Stop()
-	}
-	a.savedFlashGen++
-	gen := a.savedFlashGen
-	a.savedFlashTimer = time.AfterFunc(1800*time.Millisecond, func() {
-		if a.settingsWin != nil {
-			a.settingsWin.Update(func() {
-				a.mu.Lock()
-				current := a.savedFlashGen == gen
-				a.mu.Unlock()
-				if current {
-					a.settingsCtrl.JustSavedKey = false
-				}
-			})
-		}
-	})
-	a.mu.Unlock()
-	if a.settingsCtrl != nil {
-		a.settingsCtrl.JustSavedKey = true
-	}
-}
-
-func (a *honeApp) invalidateModelFetch(pid providers.ProviderID) {
+func (a *rewordApp) invalidateModelFetch(pid providers.ProviderID) {
 	a.mu.Lock()
 	delete(a.fetchedProviders, pid)
 	a.fetchGen[pid]++
@@ -1257,7 +1298,7 @@ func previewSampleModels(pid providers.ProviderID) []string {
 	}
 }
 
-func (a *honeApp) refreshModelsSilently(pid providers.ProviderID, force bool, showSpinner bool) {
+func (a *rewordApp) refreshModelsSilently(pid providers.ProviderID, force bool, showSpinner bool) {
 	a.mu.Lock()
 	if !force && a.fetchedProviders[pid] {
 		a.mu.Unlock()
@@ -1301,7 +1342,8 @@ func (a *honeApp) refreshModelsSilently(pid providers.ProviderID, force bool, sh
 
 	shouldSyncModels := res.OK && (len(res.Models) > 0 || !providers.Get(pid).RequiresKey)
 	if shouldSyncModels {
-		_, _ = a.st.UpdateProviderModels(pid, res.Models)
+		_, err := a.st.UpdateProviderModels(pid, res.Models)
+		logStoreErr("update provider models", err)
 	}
 
 	if a.settingsWin != nil {
@@ -1315,7 +1357,6 @@ func (a *honeApp) refreshModelsSilently(pid providers.ProviderID, force bool, sh
 			if shouldSyncModels {
 				a.settingsCtrl.RemoteModels[pid] = res.Models
 				a.settingsCtrl.Settings = a.st.GetSettings()
-				a.refreshTrayMenu()
 			}
 			if a.settingsCtrl.Settings.API.ProviderID == pid {
 				a.settingsCtrl.FetchingModels = false
@@ -1324,43 +1365,11 @@ func (a *honeApp) refreshModelsSilently(pid providers.ProviderID, force bool, sh
 	}
 }
 
-func (a *honeApp) beginKeyCommit() (uint64, context.Context) {
-	ctx, cancel := context.WithCancel(context.Background())
-	a.mu.Lock()
-	prev := a.verifyCancel
-	a.verifyCancel = cancel
-	a.keyCommitGen++
-	gen := a.keyCommitGen
-	a.mu.Unlock()
-	if prev != nil {
-		prev()
-	}
-	return gen, ctx
-}
-
-func (a *honeApp) cancelKeyCommit() {
-	a.mu.Lock()
-	prev := a.verifyCancel
-	a.verifyCancel = nil
-	a.keyCommitGen++
-	a.mu.Unlock()
-	if prev != nil {
-		prev()
-	}
-}
-
-func (a *honeApp) isKeyCommitCurrent(gen uint64) bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.keyCommitGen == gen
-}
-
-func (a *honeApp) commitAPIKeyAsync(pid providers.ProviderID, model, rawKey string, skipVerify bool) {
-	gen, ctx := a.beginKeyCommit()
-	a.clearKeyNotice()
-	a.clearSavedFlash()
-	a.settingsCtrl.VerifyingKey = true
-	a.settingsCtrl.VerifyError = ""
+func (a *rewordApp) commitAPIKeyAsync(pid providers.ProviderID, model, rawKey string, skipVerify bool) {
+	gen, ctx := a.apiKeyFlow.begin()
+	a.apiKeyFlow.clearNotice(&a.settingsCtrl.APIKey)
+	a.apiKeyFlow.clearSavedFlash(&a.settingsCtrl.APIKey)
+	a.settingsCtrl.APIKey.BeginVerify()
 	a.settingsWin.Invalidate()
 
 	go func() {
@@ -1371,17 +1380,16 @@ func (a *honeApp) commitAPIKeyAsync(pid providers.ProviderID, model, rawKey stri
 				Model:      model,
 				APIKey:     rawKey,
 			})
-			if !a.isKeyCommitCurrent(gen) {
+			if !a.apiKeyFlow.isCurrent(gen) {
 				return
 			}
 			if !res.OK {
 				if a.settingsWin != nil {
 					a.settingsWin.Update(func() {
-						if !a.isKeyCommitCurrent(gen) {
+						if !a.apiKeyFlow.isCurrent(gen) {
 							return
 						}
-						a.settingsCtrl.VerifyingKey = false
-						a.settingsCtrl.VerifyError = res.Message
+						a.settingsCtrl.APIKey.FailVerify(res.Message)
 					})
 				}
 				return
@@ -1389,13 +1397,14 @@ func (a *honeApp) commitAPIKeyAsync(pid providers.ProviderID, model, rawKey stri
 			fetchedModels = res.Models
 		}
 
-		if !a.isKeyCommitCurrent(gen) {
+		if !a.apiKeyFlow.isCurrent(gen) {
 			return
 		}
 
 		_, err := a.st.SaveAPIKeyForProvider(pid, rawKey)
 		if err == nil && len(fetchedModels) > 0 {
-			_, _ = a.st.UpdateProviderModels(pid, fetchedModels)
+			_, mErr := a.st.UpdateProviderModels(pid, fetchedModels)
+			logStoreErr("cache verified models", mErr)
 			a.mu.Lock()
 			a.fetchedProviders[pid] = true
 			a.fetchGen[pid]++
@@ -1405,13 +1414,11 @@ func (a *honeApp) commitAPIKeyAsync(pid providers.ProviderID, model, rawKey stri
 
 		if a.settingsWin != nil {
 			a.settingsWin.Update(func() {
-				if !a.isKeyCommitCurrent(gen) {
-					a.refreshTrayMenu()
+				if !a.apiKeyFlow.isCurrent(gen) {
 					return
 				}
-				a.settingsCtrl.VerifyingKey = false
 				if err != nil {
-					a.settingsCtrl.VerifyError = formatSecretError(err)
+					a.settingsCtrl.APIKey.FailVerify(formatSecretError(err))
 					return
 				}
 				if len(fetchedModels) > 0 {
@@ -1420,10 +1427,9 @@ func (a *honeApp) commitAPIKeyAsync(pid providers.ProviderID, model, rawKey stri
 				a.settingsCtrl.FetchingModels = false
 				a.settingsCtrl.Settings = updated
 				a.settingsCtrl.ResetKeyEditor()
-				a.settingsCtrl.VerifyError = ""
-				a.flashKeySaved()
-				a.showKeyNotice("已保存", false, false, 2400*time.Millisecond)
-				a.refreshTrayMenu()
+				a.settingsCtrl.APIKey.VerifyError = ""
+				a.apiKeyFlow.flashSaved(a.settingsWin, &a.settingsCtrl.APIKey)
+				a.apiKeyFlow.showNotice(a.settingsWin, &a.settingsCtrl.APIKey, "已保存", false, false, 2400*time.Millisecond)
 				if skipVerify && len(updated.API.Models) == 0 {
 					a.settingsCtrl.FetchingModels = true
 					go a.refreshModelsSilently(pid, true, true)
@@ -1435,7 +1441,7 @@ func (a *honeApp) commitAPIKeyAsync(pid providers.ProviderID, model, rawKey stri
 
 // ==================== Floating HUD Window ====================
 
-func (a *honeApp) createHudWindow() {
+func (a *rewordApp) createHudWindow() {
 	hudCtrl := &uiapp.HudController{
 		Platform: a.platform,
 		Dark:     a.isDarkResolved(),
@@ -1444,6 +1450,7 @@ func (a *honeApp) createHudWindow() {
 			OnCancel:            func() { a.handleCancelActive() },
 			OnRetry:             func() { go a.handleRetryLast() },
 			OnOpenSettings:      func() { a.hideHudImmediate(); a.showSettingsWindow(true) },
+			OnOpenVoiceSettings: func() { a.hideHudImmediate(); a.showVoiceSettingsWindow() },
 			OnOpenAccessibility: func() { a.hideHudImmediate(); if a.bridge != nil { a.bridge.OpenAccessibilitySettings() } },
 			OnDismiss:           func() { a.hideHud() },
 			OnHoverChanged: func(hovered bool) {
@@ -1509,7 +1516,7 @@ func (a *honeApp) createHudWindow() {
 	})
 }
 
-func (a *honeApp) positionHudBottomCenter(anchor *hudAnchor, state uiapp.HudState) {
+func (a *rewordApp) positionHudBottomCenter(anchor *hudAnchor) {
 	if a.hudWin == nil {
 		return
 	}
@@ -1524,13 +1531,11 @@ func (a *honeApp) positionHudBottomCenter(anchor *hudAnchor, state uiapp.HudStat
 
 	isMacHost := a.platform == "darwin" && runtime.GOOS == "darwin"
 	w, h := winHudWinWidth, winHudWinHeight
-	pillH := 36
+	pillH := 40
 	if isMacHost {
-		pillH = 40
 		w = macHudWinWidth
 		h = macHudWinHeight
 	}
-	_ = state
 
 	x := wa.X + (wa.Width-w)/2
 	// Keep the HUD pill sitting ~24px cleanly above the Windows Taskbar / macOS Dock,
@@ -1545,7 +1550,7 @@ func (a *honeApp) positionHudBottomCenter(anchor *hudAnchor, state uiapp.HudStat
 	a.hudWin.SetBounds(mygo.Rectangle{X: x, Y: y, Width: w, Height: h})
 }
 
-func (a *honeApp) showHud(state uiapp.HudState, anchor *hudAnchor, autoHide time.Duration) {
+func (a *rewordApp) showHud(state uiapp.HudState, anchor *hudAnchor, autoHide time.Duration) {
 	if a.hudWin == nil {
 		return
 	}
@@ -1575,7 +1580,7 @@ func (a *honeApp) showHud(state uiapp.HudState, anchor *hudAnchor, autoHide time
 	mygo.RunOnMain(func() {
 		a.hudCtrl.Exiting = false
 		a.hudCtrl.State = state
-		a.positionHudBottomCenter(useAnchor, state)
+		a.positionHudBottomCenter(useAnchor)
 		a.hudWin.ShowInactive()
 		a.hudWin.Invalidate()
 	})
@@ -1600,7 +1605,7 @@ func (a *honeApp) showHud(state uiapp.HudState, anchor *hudAnchor, autoHide time
 	}
 }
 
-func (a *honeApp) hideHud() {
+func (a *rewordApp) hideHud() {
 	if a.hudWin == nil {
 		return
 	}
@@ -1659,7 +1664,7 @@ func (a *honeApp) hideHud() {
 	a.mu.Unlock()
 }
 
-func (a *honeApp) hideHudImmediate() {
+func (a *rewordApp) hideHudImmediate() {
 	if a.hudWin == nil {
 		return
 	}
@@ -1687,18 +1692,19 @@ func (a *honeApp) hideHudImmediate() {
 
 // ==================== Global Shortcut Manager ====================
 
-func (a *honeApp) suspendShortcuts() {
+func (a *rewordApp) suspendShortcuts() {
 	mygo.GlobalShortcut.UnregisterAll()
 	if a.bridge != nil {
 		_ = a.bridge.SetDoubleTapWatcher("", nil)
+		_ = a.bridge.SetHoldKeyWatcher("", osbridge.HoldCallbacks{})
 	}
 }
 
-func (a *honeApp) applyShortcut(acc string) {
+func (a *rewordApp) applyShortcuts(polishAcc, voiceAcc string) {
 	a.suspendShortcuts()
 
-	status := uiapp.ShortcutStatus{Accelerator: acc, Registered: true}
-	trimmed := strings.TrimSpace(acc)
+	status := uiapp.ShortcutStatus{Accelerator: polishAcc, Registered: true}
+	trimmed := strings.TrimSpace(polishAcc)
 
 	if trimmed != "" {
 		if dk, ok := doubletap.Parse(trimmed); ok {
@@ -1717,12 +1723,37 @@ func (a *honeApp) applyShortcut(acc string) {
 		}
 	}
 
+	voiceStatus := uiapp.ShortcutStatus{Accelerator: voiceAcc, Registered: true}
+	vTrimmed := strings.TrimSpace(voiceAcc)
+	if vTrimmed != "" {
+		if hk, ok := doubletap.ParseHold(vTrimmed); ok {
+			if a.bridge != nil {
+				err := a.bridge.SetHoldKeyWatcher(hk, osbridge.HoldCallbacks{
+					OnArm:    func() { go a.onVoiceHoldArm() },
+					OnDisarm: func() { go a.onVoiceHoldDisarm() },
+					OnStart:  func() { go a.onVoiceHoldStart() },
+					OnEnd:    func() { go a.onVoiceHoldEnd() },
+					OnCancel: func() { go a.onVoiceHoldCancel() },
+				})
+				if err != nil {
+					voiceStatus.Registered = false
+					voiceStatus.Error = err.Error()
+				}
+			}
+		} else {
+			voiceStatus.Registered = false
+			voiceStatus.Error = "语音输入快捷键仅支持长按单个修饰键或 F1–F12"
+		}
+	}
+
 	a.mu.Lock()
 	a.activeShortcut = trimmed
+	a.activeVoiceKey = vTrimmed
 	a.mu.Unlock()
 
 	if a.settingsCtrl != nil {
 		a.settingsCtrl.ShortcutStatus = status
+		a.settingsCtrl.VoiceShortcutStatus = voiceStatus
 		if a.settingsWin != nil {
 			a.settingsWin.Invalidate()
 		}
@@ -1731,11 +1762,15 @@ func (a *honeApp) applyShortcut(acc string) {
 
 // ==================== Core In-Place Polish Workflow ====================
 
-func (a *honeApp) handleCancelActive() {
+func (a *rewordApp) handleCancelActive() {
+	if a.cancelActiveVoice() {
+		return
+	}
+
 	a.mu.Lock()
-	wasRunning := a.runningFlow || a.llmSvc.IsBusy()
+	wasRunning := a.flowKind != flowIdle || a.llmSvc.IsBusy()
 	a.activeFlowID++
-	a.runningFlow = false
+	a.flowKind = flowIdle
 	a.mu.Unlock()
 
 	a.llmSvc.CancelActive()
@@ -1744,39 +1779,33 @@ func (a *honeApp) handleCancelActive() {
 	}
 }
 
-func (a *honeApp) isFlowCurrent(flowID uint64) bool {
+func (a *rewordApp) isFlowCurrent(flowID uint64) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.activeFlowID == flowID
 }
 
-func (a *honeApp) triggerInPlacePolish() {
+func (a *rewordApp) triggerInPlacePolish() {
 	if a.bridge == nil {
 		return
 	}
 
 	a.mu.Lock()
-	if a.runningFlow && a.llmSvc.IsBusy() {
+	if a.flowKind != flowIdle && a.llmSvc.IsBusy() {
 		a.mu.Unlock()
 		a.handleCancelActive()
 		return
 	}
-	if a.runningFlow {
+	if a.flowKind != flowIdle {
 		a.mu.Unlock()
 		return
 	}
-	a.runningFlow = true
+	a.flowKind = flowTextPolish
 	a.activeFlowID++
 	myFlowID := a.activeFlowID
 	a.mu.Unlock()
 
-	defer func() {
-		a.mu.Lock()
-		if a.activeFlowID == myFlowID {
-			a.runningFlow = false
-		}
-		a.mu.Unlock()
-	}()
+	defer a.releaseFlow(myFlowID)
 
 	capRes := a.bridge.SmartCapture()
 	if !a.isFlowCurrent(myFlowID) {
@@ -1823,26 +1852,117 @@ func (a *honeApp) triggerInPlacePolish() {
 	})
 }
 
-func (a *honeApp) runPolishForCaptured(flowID uint64, capData lastFailedCapture) {
+func formatTargetAppContext(target *osbridge.TargetWindow) string {
+	if target == nil {
+		return ""
+	}
+	proc := strings.TrimSpace(target.ProcessName)
+	title := ""
+	if !osbridge.IsSensitiveContextTarget(target) {
+		title = strings.TrimSpace(target.WindowTitle)
+	}
+	var label string
+	switch {
+	case proc != "" && title != "" && !strings.EqualFold(proc, title):
+		label = proc + " - " + title
+	case title != "":
+		label = title
+	default:
+		label = proc
+	}
+	if r := []rune(label); len(r) > 80 {
+		label = string(r[:80]) + "…"
+	}
+	return label
+}
+
+func isSensitiveLogTarget(target *osbridge.TargetWindow) bool {
+	if target == nil {
+		return false
+	}
+	return osbridge.IsSensitiveContextTarget(target) || store.IsSensitiveTitleForLog(target.WindowTitle)
+}
+
+func (a *rewordApp) recordRecentPolish(mode string, target *osbridge.TargetWindow, targetApp, input, output, model string, ocrMs, llmMs int64, err error) {
+	if a.recentLog == nil || isSensitiveLogTarget(target) {
+		return
+	}
+	proc := ""
+	if target != nil {
+		proc = strings.TrimSpace(target.ProcessName)
+	}
+	errStr := ""
+	if err != nil {
+		errStr = err.Error()
+	}
+	if err := a.recentLog.Append(store.RecentLogEntry{
+		Mode:   mode,
+		Scene:  string(presets.DetectTargetAppScene(targetApp)),
+		App:    proc,
+		Model:  model,
+		OCRMs:  ocrMs,
+		LLMMs:  llmMs,
+		Input:  input,
+		Output: output,
+		Error:  errStr,
+	}); err != nil {
+		log.Printf("reword recent log append failed: %v", err)
+	}
+}
+
+func (a *rewordApp) logPolishDebug(mode string, target *osbridge.TargetWindow, targetApp, screenCtx, input, output, model string, ocrMs, llmMs int64, err error) {
+	if os.Getenv("REWORD_DEBUG_LOG") != "1" || a.st == nil || isSensitiveLogTarget(target) {
+		return
+	}
+	logPath := filepath.Join(a.st.DataDir(), "debug-polish.log")
+	f, openErr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if openErr != nil {
+		return
+	}
+	defer f.Close()
+	errStr := ""
+	if err != nil {
+		errStr = store.RedactSensitiveText(err.Error())
+	}
+	_, _ = fmt.Fprintf(f,
+		"=== %s [%s] scene=%s model=%s ocr_ms=%d llm_ms=%d ctx_runes=%d ===\napp: %s\ncontext:\n%s\ninput:\n%s\noutput:\n%s\nerr: %s\n\n",
+		time.Now().Format(time.RFC3339),
+		mode,
+		presets.DetectTargetAppScene(targetApp),
+		model,
+		ocrMs,
+		llmMs,
+		len([]rune(screenCtx)),
+		store.RedactSensitiveText(targetApp),
+		store.RedactSensitiveText(screenCtx),
+		store.RedactSensitiveText(input),
+		store.RedactSensitiveText(output),
+		errStr,
+	)
+}
+
+func (a *rewordApp) runPolishForCaptured(flowID uint64, capData lastFailedCapture) {
 	anchor := anchorFromTarget(capData.target)
 	cfg := a.st.GetSettings()
 
 	a.showHud(uiapp.HudState{Kind: uiapp.HudPolishing}, anchor, 0)
 
-	targetApp := capData.target.ProcessName
-	if targetApp == "" {
-		targetApp = capData.target.WindowTitle
-	}
+	targetApp := formatTargetAppContext(capData.target)
 	screenCtx := ""
+	var ocrMs int64
 	if cfg.ScreenContext && a.bridge != nil {
+		ocrStart := time.Now()
 		ocrCtx, ocrCancel := context.WithTimeout(context.Background(), time.Duration(osbridge.DefaultContextTimeout)*time.Millisecond)
 		screenCtx = a.bridge.CaptureWindowContext(ocrCtx, capData.target, capData.trimmed)
 		ocrCancel()
+		ocrMs = time.Since(ocrStart).Milliseconds()
 		if !a.isFlowCurrent(flowID) {
 			return
 		}
 	}
 	res, err := a.llmSvc.PolishTextWithContext(capData.trimmed, targetApp, screenCtx)
+	a.recordRecentPolish("text", capData.target, targetApp, capData.trimmed, res.Text, res.Model, ocrMs, res.DurationMs, err)
+	a.logPolishDebug("text", capData.target, targetApp, screenCtx, capData.trimmed, res.Text, res.Model, ocrMs, res.DurationMs, err)
 	if !a.isFlowCurrent(flowID) {
 		return
 	}
@@ -1856,6 +1976,7 @@ func (a *honeApp) runPolishForCaptured(flowID uint64, capData lastFailedCapture)
 		if action == uiapp.HudActionRetry {
 			cp := capData
 			a.lastFailed = &cp
+			a.lastFailedVoice = nil
 		} else {
 			a.lastFailed = nil
 		}
@@ -1878,9 +1999,6 @@ func (a *honeApp) runPolishForCaptured(flowID uint64, capData lastFailedCapture)
 		return
 	}
 
-	a.st.AddRecent(capData.trimmed, polished, capData.target.ProcessName)
-	a.syncRecentsInSettings()
-
 	if !a.bridge.IsTargetStillForeground(capData.target) {
 		mygo.Clipboard.WriteText(polished)
 		a.showHud(uiapp.HudState{
@@ -1893,7 +2011,7 @@ func (a *honeApp) runPolishForCaptured(flowID uint64, capData lastFailedCapture)
 
 	replaced := a.bridge.ReplaceInTarget(capData.target, polished, osbridge.ReplaceOptions{
 		SelectAllFirst:   capData.mode == osbridge.CaptureSelectAll,
-		RestoreClipboard: cfg.RestoreClipboardAfterPaste,
+		RestoreClipboard: true,
 		Refocus:          false,
 	})
 	if replaced {
@@ -1910,24 +2028,38 @@ func (a *honeApp) runPolishForCaptured(flowID uint64, capData lastFailedCapture)
 	}
 }
 
-func (a *honeApp) handleRetryLast() {
+func (a *rewordApp) handleRetryLast() {
 	a.mu.Lock()
-	if a.runningFlow || a.lastFailed == nil {
+	if a.flowKind != flowIdle || a.activeVoice != nil {
+		a.mu.Unlock()
+		return
+	}
+	if a.lastFailedVoice != nil {
+		if time.Now().After(a.lastFailedVoice.expiresAt) {
+			a.lastFailedVoice = nil
+			a.mu.Unlock()
+			a.showHud(uiapp.HudState{Kind: uiapp.HudInfo, Message: "语音缓存已过期，请重新说一遍"}, nil, 2000*time.Millisecond)
+			return
+		}
+		vsnap := *a.lastFailedVoice
+		a.flowKind = flowVoice
+		a.activeFlowID++
+		myFlowID := a.activeFlowID
+		a.mu.Unlock()
+		defer a.releaseFlow(myFlowID)
+		a.retryFailedVoice(myFlowID, vsnap)
+		return
+	}
+	if a.lastFailed == nil {
 		a.mu.Unlock()
 		return
 	}
 	snap := *a.lastFailed
-	a.runningFlow = true
+	a.flowKind = flowTextPolish
 	a.activeFlowID++
 	myFlowID := a.activeFlowID
 	a.mu.Unlock()
 
-	defer func() {
-		a.mu.Lock()
-		if a.activeFlowID == myFlowID {
-			a.runningFlow = false
-		}
-		a.mu.Unlock()
-	}()
+	defer a.releaseFlow(myFlowID)
 	a.runPolishForCaptured(myFlowID, snap)
 }
