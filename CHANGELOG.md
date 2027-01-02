@@ -2,7 +2,7 @@
 
 All notable user-facing changes to Reword are documented in this file.
 
-## Unreleased
+## v0.1.0 (2027-01-02)
 
 - 新增跨平台桌面托盘文本润色与长按语音输入（默认双击 `Alt`/`⌥` 润色、长按 `Alt`/`⌥` 说话，单次最长 60 秒并带最后 10 秒倒计时提示）。
 - 支持 DeepSeek、OpenAI、通义千问、OpenRouter、本地 Ollama 润色模型，以及 DeepSeek / 火山引擎豆包流式语音识别。
