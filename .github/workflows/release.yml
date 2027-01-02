@@ -27,6 +27,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
+          REPO="${{ github.repository }}"
           NOTES_FILE="release-notes.md"
           awk -v ver="$TAG" '
             /^## / {
@@ -35,10 +36,14 @@ jobs:
             }
             found { print }
           ' CHANGELOG.md > "$NOTES_FILE" || true
-          if [ -s "$NOTES_FILE" ]; then
-            gh release create "$TAG" --draft --title "$TAG" --notes-file "$NOTES_FILE"
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            if [ -s "$NOTES_FILE" ]; then
+              gh release edit "$TAG" -R "$REPO" --draft --title "$TAG" --notes-file "$NOTES_FILE"
+            fi
+          elif [ -s "$NOTES_FILE" ]; then
+            gh release create "$TAG" -R "$REPO" --draft --title "$TAG" --notes-file "$NOTES_FILE"
           else
-            gh release create "$TAG" --draft --title "$TAG" --generate-notes
+            gh release create "$TAG" -R "$REPO" --draft --title "$TAG" --generate-notes
           fi
 
   build-windows:
@@ -60,7 +65,7 @@ jobs:
       - name: Upload Windows asset
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "${{ github.ref_name }}" "dist/Reword-${{ github.ref_name }}-windows-amd64.zip" --clobber
+        run: gh release upload "${{ github.ref_name }}" "dist/Reword-${{ github.ref_name }}-windows-amd64.zip" -R "${{ github.repository }}" --clobber
 
   build-macos:
     needs: verify
@@ -85,7 +90,7 @@ jobs:
       - name: Upload macOS asset
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "${{ github.ref_name }}" "dist/Reword-${{ github.ref_name }}-macos-${{ matrix.arch }}.zip" --clobber
+        run: gh release upload "${{ github.ref_name }}" "dist/Reword-${{ github.ref_name }}-macos-${{ matrix.arch }}.zip" -R "${{ github.repository }}" --clobber
 
   publish:
     needs: [verify, build-windows, build-macos]
@@ -94,4 +99,4 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release edit "${{ github.ref_name }}" --draft=false
+        run: gh release edit "${{ github.ref_name }}" -R "${{ github.repository }}" --draft=false

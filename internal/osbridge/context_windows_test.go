@@ -20,7 +20,7 @@ var (
 	procCreateSolidBrsh = gdi32.NewProc("CreateSolidBrush")
 )
 
-func renderSyntheticChatBGRA(t *testing.T, width, height int, rows []struct {
+func renderSyntheticChatBGRA(t *testing.T, width, height int, fontFace string, rows []struct {
 	x, y int
 	text string
 }) []byte {
@@ -60,7 +60,7 @@ func renderSyntheticChatBGRA(t *testing.T, width, height int, rows []struct {
 	full := winRect{Left: 0, Top: 0, Right: int32(width), Bottom: int32(height)}
 	procFillRect.Call(memDC, uintptr(unsafe.Pointer(&full)), whiteBrush)
 
-	face, _ := syscall.UTF16PtrFromString("Microsoft YaHei")
+	face, _ := syscall.UTF16PtrFromString(fontFace)
 	hFont, _, _ := procCreateFontW.Call(
 		uintptr(uint32(0xFFFFFFE2)), // -30px crisp font
 		0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0,
@@ -87,14 +87,14 @@ func renderSyntheticChatBGRA(t *testing.T, width, height int, rows []struct {
 	return out
 }
 
-func TestWinRTOCRRecognizesChineseChatLinesAndPositions(t *testing.T) {
-	pixels := renderSyntheticChatBGRA(t, 900, 420, []struct {
+func TestWinRTOCRRecognizesEnglishChatLinesAndPositions(t *testing.T) {
+	pixels := renderSyntheticChatBGRA(t, 900, 420, "Segoe UI", []struct {
 		x, y int
 		text string
 	}{
-		{40, 40, "星瀚打印模板页脚对齐问题什么时候能更新？"},
-		{480, 150, "我这边刚调好"},
-		{40, 260, "客商主数据申请单卡在财务那边了"},
+		{40, 40, "When can we ship the footer alignment fix?"},
+		{480, 150, "Just finished testing"},
+		{40, 260, "Waiting on finance approval"},
 	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -110,7 +110,49 @@ func TestWinRTOCRRecognizesChineseChatLinesAndPositions(t *testing.T) {
 		t.Fatalf("expected >=3 OCR lines, got %d: %+v", len(lines), lines)
 	}
 	formatted := FormatOCRContext(lines, true, "", DefaultContextMaxRunes)
-	t.Logf("WinRT native COM OCR elapsed=%v\n%s", elapsed, formatted)
+	t.Logf("WinRT native COM OCR (en) elapsed=%v\n%s", elapsed, formatted)
+
+	if !strings.Contains(formatted, "[对方]") || !strings.Contains(formatted, "[我]") {
+		t.Fatalf("expected speaker tags from bounding boxes, got:\n%s", formatted)
+	}
+	lower := strings.ToLower(formatted)
+	if !strings.Contains(lower, "footer") || !strings.Contains(lower, "finance") {
+		t.Fatalf("expected English keywords recognized, got:\n%s", formatted)
+	}
+}
+
+func TestWinRTOCRRecognizesChineseChatLinesAndPositions(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	lang, err := winOCRRecognizerLanguage(ctx)
+	if err != nil {
+		t.Skipf("Windows WinRT OCR unavailable on this machine: %v", err)
+	}
+	if !strings.HasPrefix(strings.ToLower(lang), "zh") {
+		t.Skipf("Chinese WinRT OCR language pack unavailable (active recognizer: %q)", lang)
+	}
+
+	pixels := renderSyntheticChatBGRA(t, 900, 420, "Microsoft YaHei", []struct {
+		x, y int
+		text string
+	}{
+		{40, 40, "星瀚打印模板页脚对齐问题什么时候能更新？"},
+		{480, 150, "我这边刚调好"},
+		{40, 260, "客商主数据申请单卡在财务那边了"},
+	})
+
+	start := time.Now()
+	lines, err := recognizeWinBGRA(ctx, pixels, 900, 420)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Skipf("Windows WinRT OCR unavailable on this machine: %v", err)
+	}
+	if len(lines) < 3 {
+		t.Fatalf("expected >=3 OCR lines, got %d: %+v", len(lines), lines)
+	}
+	formatted := FormatOCRContext(lines, true, "", DefaultContextMaxRunes)
+	t.Logf("WinRT native COM OCR (%s) elapsed=%v\n%s", lang, elapsed, formatted)
 
 	if !strings.Contains(formatted, "[对方]") || !strings.Contains(formatted, "[我]") {
 		t.Fatalf("expected speaker tags from bounding boxes, got:\n%s", formatted)

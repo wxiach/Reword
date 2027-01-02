@@ -116,6 +116,7 @@ type ocrJob struct {
 
 type ocrJobResult struct {
 	lines []OCRLine
+	lang  string
 	err   error
 }
 
@@ -146,6 +147,7 @@ func runWinOCRWorker(jobs <-chan ocrJob) {
 	}
 
 	var engine uintptr
+	var engineLang string
 	var bufFactory uintptr
 	var bmpStatics uintptr
 
@@ -177,6 +179,7 @@ func runWinOCRWorker(jobs <-chan ocrJob) {
 				return errors.New("OcrEngine unavailable")
 			}
 			engine = eng
+			engineLang = ocrEngineLanguageTag(engine)
 		}
 		return nil
 	}
@@ -192,12 +195,33 @@ func runWinOCRWorker(jobs <-chan ocrJob) {
 		}
 		// Warmup job sends nil pixels to initialize WinRT COM factories eagerly at app launch.
 		if len(job.pixels) == 0 {
-			job.reply <- ocrJobResult{}
+			job.reply <- ocrJobResult{lang: engineLang}
 			continue
 		}
 		lines, err := recognizeBGRAWithEngine(job.ctx, bufFactory, bmpStatics, engine, job.pixels, job.width, job.height)
-		job.reply <- ocrJobResult{lines: lines, err: err}
+		job.reply <- ocrJobResult{lines: lines, lang: engineLang, err: err}
 	}
+}
+
+func ocrEngineLanguageTag(engine uintptr) string {
+	if engine == 0 {
+		return ""
+	}
+	// IOcrEngine::get_RecognizerLanguage is vtable slot 7 -> ILanguage*.
+	var langPtr uintptr
+	hr, _, _ := syscall.SyscallN(comVtbl(engine, 7), engine, uintptr(unsafe.Pointer(&langPtr)))
+	if int32(hr) < 0 || langPtr == 0 {
+		return ""
+	}
+	defer comRelease(langPtr)
+	// ILanguage::get_LanguageTag is vtable slot 6 -> HSTRING.
+	var tagHS uintptr
+	hr, _, _ = syscall.SyscallN(comVtbl(langPtr, 6), langPtr, uintptr(unsafe.Pointer(&tagHS)))
+	if int32(hr) < 0 || tagHS == 0 {
+		return ""
+	}
+	defer deleteHString(tagHS)
+	return hstringToGo(tagHS)
 }
 
 // nativePtr converts a WinRT/COM heap address returned as uintptr into unsafe.Pointer.
@@ -466,6 +490,16 @@ func recognizeBGRAWithEngine(ctx context.Context, bufFactory, bmpStatics, engine
 }
 
 func recognizeWinBGRA(ctx context.Context, pixels []byte, width, height int) ([]OCRLine, error) {
+	res := runWinOCRJob(ctx, pixels, width, height)
+	return res.lines, res.err
+}
+
+func winOCRRecognizerLanguage(ctx context.Context) (string, error) {
+	res := runWinOCRJob(ctx, nil, 0, 0)
+	return res.lang, res.err
+}
+
+func runWinOCRJob(ctx context.Context, pixels []byte, width, height int) ocrJobResult {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -476,13 +510,13 @@ func recognizeWinBGRA(ctx context.Context, pixels []byte, width, height int) ([]
 	select {
 	case jobs <- job:
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return ocrJobResult{err: ctx.Err()}
 	}
 	select {
 	case res := <-reply:
-		return res.lines, res.err
+		return res
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return ocrJobResult{err: ctx.Err()}
 	}
 }
 
