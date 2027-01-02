@@ -1,8 +1,6 @@
-# Changelog
+# 更新日志
 
-All notable user-facing changes to Reword are documented in this file.
-
-## Unreleased
+## 未发布
 
 ## v0.1.0 (2027-01-02)
 

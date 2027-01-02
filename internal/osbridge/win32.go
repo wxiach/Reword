@@ -22,6 +22,7 @@ var (
 	user32   = syscall.NewLazyDLL("user32.dll")
 	kernel32 = syscall.NewLazyDLL("kernel32.dll")
 	shcore   = syscall.NewLazyDLL("shcore.dll")
+	advapi32 = syscall.NewLazyDLL("advapi32.dll")
 
 	procGetForegroundWindow        = user32.NewProc("GetForegroundWindow")
 	procSetForegroundWindow        = user32.NewProc("SetForegroundWindow")
@@ -65,6 +66,8 @@ var (
 	procOpenProcess                = kernel32.NewProc("OpenProcess")
 	procQueryFullProcessImageNameW = kernel32.NewProc("QueryFullProcessImageNameW")
 	procCloseHandle                = kernel32.NewProc("CloseHandle")
+
+	procRegDeleteValueW = advapi32.NewProc("RegDeleteValueW")
 )
 
 const (
@@ -1193,4 +1196,75 @@ func ApplyWindowAppIcon(hwnd uintptr) {
 	if hBig, _, _ := procLoadImageW.Call(hMod, 1, imageIcon, uintptr(bigW), uintptr(bigH), lrShared); hBig != 0 {
 		procSendMessageW.Call(hwnd, wmSetIcon, iconBig, hBig)
 	}
+}
+
+const (
+	winLoginRunSubKey      = `Software\Microsoft\Windows\CurrentVersion\Run`
+	winLoginApprovedSubKey = `Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run`
+)
+
+// ConsumeLegacyLoginEntry checks whether an older MyGo login entry under legacyName
+// (e.g. "Reword" before renaming App.Name to "辞达") exists in HKCU\...\Run.
+// If found, it removes the legacy entry from Run and StartupApproved\Run and reports
+// whether it was actively enabled so the caller can re-register under the new name.
+func ConsumeLegacyLoginEntry(legacyName string) (found bool, wasEnabled bool) {
+	return consumeLegacyLoginEntryAt(winLoginRunSubKey, winLoginApprovedSubKey, legacyName)
+}
+
+func consumeLegacyLoginEntryAt(runSubKey, approvedSubKey, legacyName string) (found bool, wasEnabled bool) {
+	if strings.TrimSpace(legacyName) == "" {
+		return false, false
+	}
+	runPath, err := syscall.UTF16PtrFromString(runSubKey)
+	if err != nil {
+		return false, false
+	}
+	valName, err := syscall.UTF16PtrFromString(legacyName)
+	if err != nil {
+		return false, false
+	}
+
+	var runKey syscall.Handle
+	if err := syscall.RegOpenKeyEx(syscall.HKEY_CURRENT_USER, runPath, 0, syscall.KEY_QUERY_VALUE|syscall.KEY_SET_VALUE, &runKey); err != nil {
+		return false, false
+	}
+	defer syscall.RegCloseKey(runKey)
+
+	var valType uint32
+	var bufLen uint32
+	if err := syscall.RegQueryValueEx(runKey, valName, nil, &valType, nil, &bufLen); err != nil || bufLen == 0 {
+		return false, false
+	}
+	if valType != syscall.REG_SZ && valType != syscall.REG_EXPAND_SZ {
+		return false, false
+	}
+	u16Buf := make([]uint16, (bufLen+1)/2)
+	if err := syscall.RegQueryValueEx(runKey, valName, nil, &valType, (*byte)(unsafe.Pointer(&u16Buf[0])), &bufLen); err != nil {
+		return false, false
+	}
+	cmd := syscall.UTF16ToString(u16Buf)
+	if !strings.Contains(strings.ToLower(cmd), "--mygo-opened-at-login") {
+		return false, false
+	}
+
+	wasEnabled = true
+	if appPath, err := syscall.UTF16PtrFromString(approvedSubKey); err == nil {
+		var appKey syscall.Handle
+		if err := syscall.RegOpenKeyEx(syscall.HKEY_CURRENT_USER, appPath, 0, syscall.KEY_QUERY_VALUE|syscall.KEY_SET_VALUE, &appKey); err == nil {
+			var appType uint32
+			var appLen uint32
+			if syscall.RegQueryValueEx(appKey, valName, nil, &appType, nil, &appLen) == nil && appLen > 0 {
+				raw := make([]byte, appLen)
+				if syscall.RegQueryValueEx(appKey, valName, nil, &appType, &raw[0], &appLen) == nil && len(raw) > 0 {
+					// Odd first byte indicates Task Manager disabled this startup entry.
+					wasEnabled = raw[0]&1 == 0
+				}
+			}
+			procRegDeleteValueW.Call(uintptr(appKey), uintptr(unsafe.Pointer(valName)))
+			syscall.RegCloseKey(appKey)
+		}
+	}
+
+	procRegDeleteValueW.Call(uintptr(runKey), uintptr(unsafe.Pointer(valName)))
+	return true, wasEnabled
 }

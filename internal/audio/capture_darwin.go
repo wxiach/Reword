@@ -175,7 +175,7 @@ func StartCapture(_ string, onChunk ChunkHandler) (Session, error) {
 		macSessionsMu.Lock()
 		delete(macSessions, sessID)
 		macSessionsMu.Unlock()
-		return nil, fmt.Errorf("无法打开麦克风（AudioQueue %d），请检查麦克风权限", st)
+		return nil, fmt.Errorf("无法打开麦克风（错误码 %d），请检查麦克风权限", st)
 	}
 	sess.aq = aq
 

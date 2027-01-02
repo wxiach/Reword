@@ -3,6 +3,9 @@
 package osbridge
 
 import (
+	"fmt"
+	"os"
+	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -114,5 +117,86 @@ func TestWinVKMappingSideSpecificAndFunctionKeys(t *testing.T) {
 	}
 	if got := vkToDoubleTapKey(vkF1 + 1); got != doubletap.KeyF2 {
 		t.Fatalf("vkF2 -> %q, want f2", got)
+	}
+}
+
+func TestConsumeLegacyLoginEntry(t *testing.T) {
+	procCreateKey := advapi32.NewProc("RegCreateKeyExW")
+	procSetVal := advapi32.NewProc("RegSetValueExW")
+	procDelKey := advapi32.NewProc("RegDeleteKeyW")
+
+	baseSub := fmt.Sprintf(`Software\RewordTest_LegacyLogin_%d`, os.Getpid())
+	runSub := baseSub + `\Run`
+	appSub := baseSub + `\Approved`
+
+	createKey := func(sub string) syscall.Handle {
+		p, _ := syscall.UTF16PtrFromString(sub)
+		var h syscall.Handle
+		var disp uint32
+		r, _, _ := procCreateKey.Call(
+			uintptr(syscall.HKEY_CURRENT_USER),
+			uintptr(unsafe.Pointer(p)),
+			0, 0, 0,
+			syscall.KEY_QUERY_VALUE|syscall.KEY_SET_VALUE,
+			0,
+			uintptr(unsafe.Pointer(&h)),
+			uintptr(unsafe.Pointer(&disp)),
+		)
+		if r != 0 {
+			t.Fatalf("RegCreateKeyExW(%s) failed: %d", sub, r)
+		}
+		return h
+	}
+	deleteKey := func(sub string) {
+		p, _ := syscall.UTF16PtrFromString(sub)
+		procDelKey.Call(uintptr(syscall.HKEY_CURRENT_USER), uintptr(unsafe.Pointer(p)))
+	}
+	setSZ := func(h syscall.Handle, name, val string) {
+		np, _ := syscall.UTF16PtrFromString(name)
+		vp, _ := syscall.UTF16FromString(val)
+		r, _, _ := procSetVal.Call(uintptr(h), uintptr(unsafe.Pointer(np)), 0, syscall.REG_SZ, uintptr(unsafe.Pointer(&vp[0])), uintptr(len(vp)*2))
+		if r != 0 {
+			t.Fatalf("RegSetValueExW SZ failed: %d", r)
+		}
+	}
+	setBin := func(h syscall.Handle, name string, val []byte) {
+		np, _ := syscall.UTF16PtrFromString(name)
+		r, _, _ := procSetVal.Call(uintptr(h), uintptr(unsafe.Pointer(np)), 0, syscall.REG_BINARY, uintptr(unsafe.Pointer(&val[0])), uintptr(len(val)))
+		if r != 0 {
+			t.Fatalf("RegSetValueExW BIN failed: %d", r)
+		}
+	}
+
+	hRun := createKey(runSub)
+	hApp := createKey(appSub)
+	defer func() {
+		syscall.RegCloseKey(hApp)
+		syscall.RegCloseKey(hRun)
+		deleteKey(appSub)
+		deleteKey(runSub)
+		deleteKey(baseSub)
+	}()
+
+	// 1. Non-MyGo entry must never be touched.
+	setSZ(hRun, "Reword", `"C:\Other\Reword.exe" --background`)
+	if found, enabled := consumeLegacyLoginEntryAt(runSub, appSub, "Reword"); found || enabled {
+		t.Fatalf("expected non-mygo entry untouched, got found=%v enabled=%v", found, enabled)
+	}
+
+	// 2. Enabled MyGo entry -> consumed cleanly with wasEnabled=true.
+	setSZ(hRun, "Reword", `"C:\Apps\Reword.exe" --mygo-opened-at-login`)
+	setBin(hApp, "Reword", []byte{0x02, 0x00, 0x00, 0x00})
+	if found, enabled := consumeLegacyLoginEntryAt(runSub, appSub, "Reword"); !found || !enabled {
+		t.Fatalf("expected enabled legacy entry consumed (true, true), got (%v, %v)", found, enabled)
+	}
+	if found, _ := consumeLegacyLoginEntryAt(runSub, appSub, "Reword"); found {
+		t.Fatal("legacy entry should have been deleted after consumption")
+	}
+
+	// 3. Task-Manager-disabled MyGo entry (odd byte 0x03) -> consumed with wasEnabled=false.
+	setSZ(hRun, "Reword", `"C:\Apps\Reword.exe" --mygo-opened-at-login`)
+	setBin(hApp, "Reword", []byte{0x03, 0x00, 0x00, 0x00})
+	if found, enabled := consumeLegacyLoginEntryAt(runSub, appSub, "Reword"); !found || enabled {
+		t.Fatalf("expected disabled legacy entry consumed (true, false), got (%v, %v)", found, enabled)
 	}
 }

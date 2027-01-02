@@ -12,7 +12,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
+	"unicode/utf16"
 )
+
+const defaultAppVersion = "0.1.0"
 
 type icoFrame struct {
 	Size    int
@@ -21,10 +26,14 @@ type icoFrame struct {
 }
 
 func main() {
-	var srcPath, outAssetsDir, outSysoPath, previewPath string
+	var srcPath, outAssetsDir, outSysoPath, previewPath, versionStr, goarch string
+	var sysoOnly bool
 	flag.StringVar(&srcPath, "src", "", "path to 1024x1024 source master PNG")
 	flag.StringVar(&outAssetsDir, "assets", "assets", "output directory for AppIcon-1024.png, Reword.ico, Reword.icns")
-	flag.StringVar(&outSysoPath, "syso", "rsrc_windows_amd64.syso", "output path for Windows amd64 COFF resource .syso")
+	flag.StringVar(&outSysoPath, "syso", "rsrc_windows_amd64.syso", "output path for Windows COFF resource .syso")
+	flag.StringVar(&versionStr, "version", defaultAppVersion, "application version embedded in Windows VS_VERSION_INFO")
+	flag.StringVar(&goarch, "arch", "amd64", "target Windows GOARCH for .syso (amd64, arm64, 386)")
+	flag.BoolVar(&sysoOnly, "syso-only", false, "only generate the Windows .syso file without rewriting assets/")
 	flag.StringVar(&previewPath, "preview", "", "optional PNG preview path decoding written .ico and .icns")
 	flag.Parse()
 
@@ -46,23 +55,25 @@ func main() {
 		master = resizeLanczos3(master, 1024, 1024)
 	}
 
-	if err := os.MkdirAll(outAssetsDir, 0o755); err != nil {
-		fatalf("mkdir assets: %v", err)
+	if !sysoOnly {
+		if err := os.MkdirAll(outAssetsDir, 0o755); err != nil {
+			fatalf("mkdir assets: %v", err)
+		}
+
+		// 1. assets/AppIcon-1024.png — clean full-bleed lossless 1024x1024 master.
+		appIconPath := filepath.Join(outAssetsDir, "AppIcon-1024.png")
+		if decoded.Bounds().Dx() == 1024 && decoded.Bounds().Dy() == 1024 {
+			if err := os.WriteFile(appIconPath, rawSrc, 0o644); err != nil {
+				fatalf("write %s: %v", appIconPath, err)
+			}
+		} else {
+			if err := writePNG(appIconPath, master); err != nil {
+				fatalf("write %s: %v", appIconPath, err)
+			}
+		}
 	}
 
-	// 1. assets/AppIcon-1024.png — clean full-bleed lossless 1024x1024 master.
-	appIconPath := filepath.Join(outAssetsDir, "AppIcon-1024.png")
-	if decoded.Bounds().Dx() == 1024 && decoded.Bounds().Dy() == 1024 {
-		if err := os.WriteFile(appIconPath, rawSrc, 0o644); err != nil {
-			fatalf("write %s: %v", appIconPath, err)
-		}
-	} else {
-		if err := writePNG(appIconPath, master); err != nil {
-			fatalf("write %s: %v", appIconPath, err)
-		}
-	}
-
-	// 2. assets/Reword.ico — 16, 24, 32, 48, 64 (32-bit BGRA DIB+AND) + 128, 256 (PNG).
+	// 2. Windows multi-resolution icon frames — 16, 24, 32, 48, 64 (32-bit BGRA DIB+AND) + 128, 256 (PNG).
 	icoSizes := []int{16, 24, 32, 48, 64, 128, 256}
 	frames := make([]icoFrame, 0, len(icoSizes))
 	for _, s := range icoSizes {
@@ -85,15 +96,21 @@ func main() {
 			})
 		}
 	}
-	icoBytes := encodeICO(frames)
+
+	var icoBytes, icnsBytes []byte
+	appIconPath := filepath.Join(outAssetsDir, "AppIcon-1024.png")
 	icoPath := filepath.Join(outAssetsDir, "Reword.ico")
-	if err := os.WriteFile(icoPath, icoBytes, 0o644); err != nil {
-		fatalf("write %s: %v", icoPath, err)
+	icnsPath := filepath.Join(outAssetsDir, "Reword.icns")
+	if !sysoOnly {
+		icoBytes = encodeICO(frames)
+		if err := os.WriteFile(icoPath, icoBytes, 0o644); err != nil {
+			fatalf("write %s: %v", icoPath, err)
+		}
 	}
 
-	// 3. rsrc_windows_amd64.syso — RT_GROUP_ICON ID 1 + RT_ICON 1..N (NO XML manifest!).
+	// 3. Windows .syso — RT_GROUP_ICON ID 1 + RT_ICON 1..N + RT_VERSION ID 1 (NO XML manifest!).
 	if outSysoPath != "" {
-		sysoBytes, err := buildWinIconSyso(frames, "amd64")
+		sysoBytes, err := buildWinIconSyso(frames, versionStr, goarch)
 		if err != nil {
 			fatalf("build syso: %v", err)
 		}
@@ -102,13 +119,16 @@ func main() {
 		}
 	}
 
+	if sysoOnly {
+		return
+	}
+
 	// 4. assets/Reword.icns — macOS HIG squircle + ~10% safe margin + subtle glass rim + shadow.
 	macMaster := renderMacSquircle1024(master)
-	icnsBytes, err := encodeICNS(macMaster)
+	icnsBytes, err = encodeICNS(macMaster)
 	if err != nil {
 		fatalf("encode icns: %v", err)
 	}
-	icnsPath := filepath.Join(outAssetsDir, "Reword.icns")
 	if err := os.WriteFile(icnsPath, icnsBytes, 0o644); err != nil {
 		fatalf("write %s: %v", icnsPath, err)
 	}
@@ -626,10 +646,103 @@ func encodeICNS(mac1024 *image.NRGBA) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-// buildWinIconSyso builds a pure-Go Windows COFF .syso containing ONLY RT_ICON
-// (IDs 1..N) and RT_GROUP_ICON (ID 1) — intentionally omitting RT_MANIFEST so it
-// never conflicts with MyGo's own DPI awareness setup.
-func buildWinIconSyso(frames []icoFrame, goarch string) ([]byte, error) {
+func parseVersionQuad(ver string) ([4]uint16, string) {
+	clean := strings.TrimPrefix(strings.TrimSpace(ver), "v")
+	if clean == "" {
+		clean = defaultAppVersion
+	}
+	core, _, _ := strings.Cut(clean, "-")
+	parts := strings.Split(core, ".")
+	var quad [4]uint16
+	for i := 0; i < len(parts) && i < 4; i++ {
+		if n, err := strconv.Atoi(parts[i]); err == nil && n >= 0 && n <= 65535 {
+			quad[i] = uint16(n)
+		}
+	}
+	return quad, clean
+}
+
+func encodeVersionNode(wType uint16, key string, val []byte, valLenField uint16, children ...[]byte) []byte {
+	le := binary.LittleEndian
+	buf := make([]byte, 6) // wLength, wValueLength, wType
+	le.PutUint16(buf[2:4], valLenField)
+	le.PutUint16(buf[4:6], wType)
+
+	keyU16 := append(utf16.Encode([]rune(key)), 0)
+	for _, u := range keyU16 {
+		var b [2]byte
+		le.PutUint16(b[:], u)
+		buf = append(buf, b[:]...)
+	}
+	for len(buf)%4 != 0 {
+		buf = append(buf, 0)
+	}
+	if len(val) > 0 {
+		buf = append(buf, val...)
+	}
+	for _, ch := range children {
+		for len(buf)%4 != 0 {
+			buf = append(buf, 0)
+		}
+		buf = append(buf, ch...)
+	}
+	le.PutUint16(buf[0:2], uint16(len(buf)))
+	return buf
+}
+
+func encodeVersionString(key, value string) []byte {
+	valU16 := append(utf16.Encode([]rune(value)), 0)
+	valBytes := make([]byte, len(valU16)*2)
+	for i, u := range valU16 {
+		binary.LittleEndian.PutUint16(valBytes[i*2:], u)
+	}
+	return encodeVersionNode(1, key, valBytes, uint16(len(valU16)))
+}
+
+// buildWinVersionInfo encodes a Win32 VS_VERSION_INFO resource block (Simplified
+// Chinese 0x0804 / UTF-16LE 0x04B0) so Windows Task Manager, Startup Apps, Volume
+// Mixer, and Explorer Properties display "辞达" instead of "Reword.exe".
+func buildWinVersionInfo(version string) []byte {
+	quad, cleanVer := parseVersionQuad(version)
+	le := binary.LittleEndian
+
+	var ffi [52]byte
+	le.PutUint32(ffi[0:], 0xFEEF04BD)                                // dwSignature
+	le.PutUint32(ffi[4:], 0x00010000)                                // dwStrucVersion
+	le.PutUint32(ffi[8:], (uint32(quad[0])<<16)|uint32(quad[1]))     // dwFileVersionMS
+	le.PutUint32(ffi[12:], (uint32(quad[2])<<16)|uint32(quad[3]))    // dwFileVersionLS
+	le.PutUint32(ffi[16:], (uint32(quad[0])<<16)|uint32(quad[1]))    // dwProductVersionMS
+	le.PutUint32(ffi[20:], (uint32(quad[2])<<16)|uint32(quad[3]))    // dwProductVersionLS
+	le.PutUint32(ffi[24:], 0x0000003F)                               // dwFileFlagsMask
+	le.PutUint32(ffi[28:], 0)                                        // dwFileFlags
+	le.PutUint32(ffi[32:], 0x00040004)                               // dwFileOS (VOS_NT_WINDOWS32)
+	le.PutUint32(ffi[36:], 0x00000001)                               // dwFileType (VFT_APP)
+
+	strTable := encodeVersionNode(1, "080404b0", nil, 0,
+		encodeVersionString("CompanyName", "辞达"),
+		encodeVersionString("FileDescription", "辞达"),
+		encodeVersionString("FileVersion", cleanVer),
+		encodeVersionString("InternalName", "Reword"),
+		encodeVersionString("LegalCopyright", "© 2027 辞达"),
+		encodeVersionString("OriginalFilename", "Reword.exe"),
+		encodeVersionString("ProductName", "辞达"),
+		encodeVersionString("ProductVersion", cleanVer),
+	)
+	strFileInfo := encodeVersionNode(1, "StringFileInfo", nil, 0, strTable)
+
+	var trans [4]byte
+	le.PutUint16(trans[0:2], 0x0804) // zh-CN
+	le.PutUint16(trans[2:4], 0x04B0) // 1200 (UTF-16LE)
+	varTranslation := encodeVersionNode(0, "Translation", trans[:], 4)
+	varFileInfo := encodeVersionNode(1, "VarFileInfo", nil, 0, varTranslation)
+
+	return encodeVersionNode(0, "VS_VERSION_INFO", ffi[:], uint16(len(ffi)), strFileInfo, varFileInfo)
+}
+
+// buildWinIconSyso builds a pure-Go Windows COFF .syso containing RT_ICON (IDs 1..N),
+// RT_GROUP_ICON (ID 1), and RT_VERSION (ID 1, Chinese "辞达" metadata) — intentionally
+// omitting RT_MANIFEST so it never conflicts with MyGo's own DPI awareness setup.
+func buildWinIconSyso(frames []icoFrame, version string, goarch string) ([]byte, error) {
 	arch, ok := map[string]struct{ machine, relocation uint16 }{
 		"amd64": {0x8664, 0x0003}, // IMAGE_REL_AMD64_ADDR32NB
 		"arm64": {0xAA64, 0x0002}, // IMAGE_REL_ARM64_ADDR32NB
@@ -642,7 +755,9 @@ func buildWinIconSyso(frames []icoFrame, goarch string) ([]byte, error) {
 	const (
 		rtIcon      = 3
 		rtGroupIcon = 14
+		rtVersion   = 16
 		langENUS    = 0x0409
+		langZhCN    = 0x0804
 	)
 
 	iconMap := make(map[uint16][]byte, len(frames))
@@ -664,6 +779,7 @@ func buildWinIconSyso(frames []icoFrame, goarch string) ([]byte, error) {
 	res := map[uint16]map[uint16][]byte{
 		rtIcon:      iconMap,
 		rtGroupIcon: {1: group.Bytes()},
+		rtVersion:   {1: buildWinVersionInfo(version)},
 	}
 
 	sortedKeys := func(m map[uint16][]byte) []uint16 {
@@ -674,7 +790,7 @@ func buildWinIconSyso(frames []icoFrame, goarch string) ([]byte, error) {
 		slices.Sort(ks)
 		return ks
 	}
-	types := []uint16{rtIcon, rtGroupIcon}
+	types := []uint16{rtIcon, rtGroupIcon, rtVersion}
 
 	dirSize := func(n int) int { return 16 + 8*n }
 	size := dirSize(len(types))
@@ -703,11 +819,15 @@ func buildWinIconSyso(frames []icoFrame, goarch string) ([]byte, error) {
 		idDir := next
 		setDirCount(idDir, len(ids))
 		next += dirSize(len(ids))
+		leafLang := uint32(langENUS)
+		if t == rtVersion {
+			leafLang = langZhCN
+		}
 		for j, id := range ids {
 			le.PutUint32(raw[idDir+16+8*j:], uint32(id))
 			le.PutUint32(raw[idDir+16+8*j+4:], uint32(next)|0x80000000)
 			setDirCount(next, 1)
-			le.PutUint32(raw[next+16:], langENUS)
+			le.PutUint32(raw[next+16:], leafLang)
 			le.PutUint32(raw[next+20:], uint32(entry))
 			next += dirSize(1)
 

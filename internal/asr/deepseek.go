@@ -32,7 +32,7 @@ type deepSeekSession struct {
 func startDeepSeekSession(cfg Config) (Session, error) {
 	key := strings.TrimSpace(cfg.APIKey)
 	if key == "" {
-		return nil, errors.New("请先在润色模型中配置 DeepSeek API Key")
+		return nil, errors.New("请先在润色模型中配置 DeepSeek 密钥")
 	}
 	cfg.APIKey = key
 	if strings.TrimSpace(cfg.DeepSeekEndpoint) == "" {

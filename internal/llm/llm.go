@@ -249,7 +249,7 @@ func (s *Service) polishWithMessages(text string, messages []presets.ChatMessage
 	started := time.Now()
 
 	if spec.RequiresKey && !providers.IsLocalEndpoint(baseURL) && apiKey == "" {
-		return PolishResult{}, errors.New("请先配置 API Key")
+		return PolishResult{}, errors.New("请先配置 API 密钥")
 	}
 	if model == "" {
 		return PolishResult{}, errors.New("请先获取并选择可用模型")
@@ -485,7 +485,7 @@ func (s *Service) TestConnectionContext(parentCtx context.Context, params TestPa
 		apiKey = s.store.GetAPIKey(providerID)
 	}
 	if spec.RequiresKey && apiKey == "" {
-		return ConnectionTestResult{OK: false, Message: "请先填写 API Key。"}
+		return ConnectionTestResult{OK: false, Message: "请先填写 API 密钥。"}
 	}
 
 	ctx, cancel := context.WithTimeout(parentCtx, 12*time.Second)

@@ -62,7 +62,7 @@ func settingsWindowDimensions(platform string) (defW, defH, minW, minH int) {
 
 var (
 	appVersion     = "0.1.0"
-	settingsErrRe  = regexp.MustCompile(`(?i)API Key|HTTP 401|HTTP 402|HTTP 403|HTTP 404|配置|余额|额度|无权访问|模型暂不可用|切换其他模型|模型设置|可用模型|选择可用模型`)
+	settingsErrRe  = regexp.MustCompile(`(?i)密钥|API Key|HTTP 401|HTTP 402|HTTP 403|HTTP 404|配置|余额|额度|无权访问|模型暂不可用|切换其他模型|模型设置|可用模型|选择可用模型`)
 	httpPrefixRe   = regexp.MustCompile(`(?i)^HTTP\s+\d+\s*[：:]\s*`)
 	reqFailPrefRe  = regexp.MustCompile(`^请求失败[：:]\s*`)
 )
@@ -83,20 +83,20 @@ func shortenHudError(msg string) string {
 		return "请求失败"
 	}
 	switch {
-	case strings.Contains(trimmed, "火山引擎 API Key") || strings.Contains(trimmed, "火山引擎 语音 API Key"):
+	case strings.Contains(trimmed, "请先") && strings.Contains(trimmed, "火山引擎"):
 		return "请先配置火山密钥"
-	case strings.Contains(trimmed, "DeepSeek API Key"):
+	case strings.Contains(trimmed, "请先") && strings.Contains(trimmed, "DeepSeek"):
 		return "请先配置 DeepSeek 密钥"
 	case strings.Contains(trimmed, "麦克风"):
 		return "无法打开麦克风"
 	case strings.Contains(trimmed, "辅助功能"):
 		return "需开启辅助功能"
-	case strings.Contains(trimmed, "请先配置 API Key") || strings.Contains(trimmed, "请先填写 API Key"):
-		return "请先配置 API Key"
+	case (strings.Contains(trimmed, "请先配置") || strings.Contains(trimmed, "请先填写")) && (strings.Contains(trimmed, "密钥") || strings.Contains(trimmed, "API Key")):
+		return "请先配置密钥"
 	case strings.Contains(trimmed, "选择可用模型"):
 		return "请先选择模型"
-	case strings.Contains(trimmed, "401") || strings.Contains(trimmed, "无效或已过期"):
-		return "API Key 无效"
+	case strings.Contains(trimmed, "401") || strings.Contains(trimmed, "无效或已过期") || strings.Contains(trimmed, "无效或未授权"):
+		return "密钥无效"
 	case strings.Contains(trimmed, "402") || strings.Contains(trimmed, "余额") || strings.Contains(trimmed, "额度不足"):
 		return "账户余额不足"
 	case strings.Contains(trimmed, "403") || strings.Contains(trimmed, "无权访问"):
@@ -435,7 +435,7 @@ func main() {
 	flag.BoolVar(&pv.stayOpen, "preview-stay", false, "keep preview window open")
 	flag.Parse()
 
-	mygo.App.SetName("Reword")
+	mygo.App.SetName("辞达")
 	mygo.App.SetVersion(appVersion)
 
 	if runtime.GOOS == "darwin" {
@@ -1244,6 +1244,11 @@ func (a *rewordApp) showSettingsWindow(focusKey bool) {
 func (a *rewordApp) syncLaunchAtLoginFromOS() bool {
 	if a.preview.enabled {
 		return false
+	}
+	if found, wasEnabled := osbridge.ConsumeLegacyLoginEntry("Reword"); found && wasEnabled && !mygo.App.OpenAtLogin() {
+		if err := mygo.App.SetOpenAtLogin(true); err != nil {
+			log.Printf("migrate open at login failed: %v", err)
+		}
 	}
 	actual := mygo.App.OpenAtLogin()
 	cfg := a.st.GetSettings()

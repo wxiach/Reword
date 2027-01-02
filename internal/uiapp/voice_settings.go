@@ -225,7 +225,7 @@ func (s *SettingsController) voiceProviderPillsSection(c *ui.Context, pal Palett
 	activeID := s.Settings.Voice.ProviderID
 	subtitle := "整段上传 · 复用 DeepSeek 密钥"
 	if activeID == asr.ProviderVolcengine {
-		subtitle = "WebSocket 流式 · 豆包大模型"
+		subtitle = "实时流式 · 豆包大模型"
 	}
 
 	ui.Column(c).FillWidth().Gap(headerGap).Children(func() {
@@ -416,7 +416,7 @@ func (s *SettingsController) volcAPIKeyBlock(c *ui.Context, pal Palette) {
 		BoxKey:             "volc-key-box",
 		InputKeyPrefix:     "volc-key-inp",
 		InputLabel:         "火山密钥",
-		DefaultPlaceholder: "填入火山豆包语音 API Key",
+		DefaultPlaceholder: "填入火山豆包语音密钥",
 		ClearKey:           "clear-volc-key",
 		ClearLabel:         "清除火山密钥",
 		EyeKey:             "toggle-volc-eye",

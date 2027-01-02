@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Version = "0.1.0",
     [string]$Arch = "amd64",
     [string]$OutDir = "dist"
@@ -19,8 +19,14 @@ try {
     $DestDir = Join-Path $RootDir $OutDir
     New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
     $OutExe = Join-Path $DestDir "Reword.exe"
+    $SysoFile = Join-Path $RootDir "rsrc_windows_$Arch.syso"
 
-    Write-Host "Building Reword v$Version (windows/$Arch)..."
+    Write-Host "Building 辞达 (Reword) v$Version (windows/$Arch)..."
+    & go run ./tools/genicons -src assets/AppIcon-1024.png -syso $SysoFile -arch $Arch -version $Version -syso-only
+    if ($LASTEXITCODE -ne 0) {
+        throw "genicons syso generation failed with exit code $LASTEXITCODE"
+    }
+
     $env:CGO_ENABLED = "0"
     $env:GOOS = "windows"
     $env:GOARCH = $Arch
@@ -33,6 +39,9 @@ try {
 
     Write-Host "Packaged $OutExe (windows/$Arch, v$Version)"
 } finally {
+    if ($Arch -ne "amd64") {
+        Remove-Item (Join-Path $RootDir "rsrc_windows_$Arch.syso") -ErrorAction SilentlyContinue
+    }
     Remove-Item Env:CGO_ENABLED, Env:GOOS, Env:GOARCH -ErrorAction SilentlyContinue
     Pop-Location
 }

@@ -248,7 +248,7 @@ func HumanizeError(rawErr string, baseURL string, status int) string {
 	}
 
 	if status == 401 || (status != 403 && authErrRe.MatchString(raw)) {
-		return prefix + "API Key 无效或已过期，请核对后重试。"
+		return prefix + "API 密钥无效或已过期，请核对后重试。"
 	}
 	if status == 403 {
 		return "HTTP 403：账号无权访问该模型，请检查服务商权限。"

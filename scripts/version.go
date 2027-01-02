@@ -38,6 +38,11 @@ var (
 			pattern: regexp.MustCompile(`(\$Version\s*=\s*")([^"]+)(")`),
 			replace: func(ver string) string { return `${1}` + ver + `${3}` },
 		},
+		{
+			path:    "tools/genicons/main.go",
+			pattern: regexp.MustCompile(`(defaultAppVersion\s*=\s*")([^"]+)(")`),
+			replace: func(ver string) string { return `${1}` + ver + `${3}` },
+		},
 	}
 )
 

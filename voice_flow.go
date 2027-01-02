@@ -374,6 +374,8 @@ func (a *rewordApp) buildASRConfig(cfg store.Settings) asr.Config {
 
 func (a *rewordApp) classifyVoiceErrorAction(msg string, provider asr.ProviderID) uiapp.HudAction {
 	if classifyErrorAction(msg) == uiapp.HudActionSettings ||
+		strings.Contains(msg, "语音密钥") ||
+		strings.Contains(msg, "火山引擎密钥") ||
 		strings.Contains(msg, "语音 API Key") ||
 		strings.Contains(msg, "火山引擎 API Key") ||
 		strings.Contains(msg, "开通对应模型") ||

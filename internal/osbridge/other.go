@@ -34,3 +34,6 @@ func (*noopBridge) ReplaceInTarget(*TargetWindow, string, ReplaceOptions) bool {
 
 // ApplyWindowAppIcon is a no-op on unsupported platforms.
 func ApplyWindowAppIcon(uintptr) {}
+
+// ConsumeLegacyLoginEntry is a no-op on unsupported platforms.
+func ConsumeLegacyLoginEntry(string) (bool, bool) { return false, false }

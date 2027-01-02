@@ -274,8 +274,8 @@ func TestConnectionContextCancelCaptivePortalAndInvalidURL(t *testing.T) {
 	err200Svc := NewService(st, WithBaseURLOverride(err200Srv.URL), WithHTTPClient(err200Srv.Client()))
 
 	jsonErrRes := err200Svc.TestConnection(TestParams{ProviderID: providers.ProviderDeepSeek, APIKey: "sk-bad"})
-	if jsonErrRes.OK || !strings.Contains(jsonErrRes.Message, "API Key") {
-		t.Fatalf("HTTP 200 JSON error must fail with API Key message, got %+v", jsonErrRes)
+	if jsonErrRes.OK || !strings.Contains(jsonErrRes.Message, "API 密钥") {
+		t.Fatalf("HTTP 200 JSON error must fail with API key message, got %+v", jsonErrRes)
 	}
 
 	mode200 = "missing-data"

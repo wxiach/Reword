@@ -422,7 +422,7 @@ func TestAPIKeyVerifyErrorAndForceSave(t *testing.T) {
 
 	ctrl.APIKey.Draft = "sk-force-save-test"
 	ctrl.APIKey.Mode = KeyEditorEditing
-	ctrl.APIKey.VerifyError = "HTTP 401：API Key 无效或已过期，请前往服务商控制台确认密钥权限、余额以及网络代理配置后重试。"
+	ctrl.APIKey.VerifyError = "HTTP 401：API 密钥无效或已过期，请前往服务商控制台确认密钥权限、余额以及网络代理配置后重试。"
 	tt := ui.NewTester(ctrl.View, 460, 524)
 
 	// VerifyError sits directly underneath API 密钥 and ABOVE 模型.
@@ -736,7 +736,7 @@ func TestHudViewStatesCallbacksAndEstimatedWidth(t *testing.T) {
 	}
 
 	// Error state with Settings action
-	hud.State = HudState{Kind: HudError, Message: "API Key 无效", Action: HudActionSettings}
+	hud.State = HudState{Kind: HudError, Message: "密钥无效", Action: HudActionSettings}
 	tt.Frame()
 	tt.Advance(300 * time.Millisecond)
 	if err := tt.Click("去设置"); err != nil {
@@ -973,7 +973,7 @@ func TestPageTransitionsNeverPanicAcrossSteadySizes(t *testing.T) {
 			tt.Frame()
 
 			// Toggle multi-line VerifyError on and off on PageModel
-			ctrl.APIKey.VerifyError = "HTTP 401：API Key 无效或已过期，请前往服务商控制台确认密钥权限、余额以及网络代理配置后重试。"
+			ctrl.APIKey.VerifyError = "HTTP 401：API 密钥无效或已过期，请前往服务商控制台确认密钥权限、余额以及网络代理配置后重试。"
 			tt.Frame()
 			ctrl.APIKey.VerifyError = ""
 			tt.Frame()

@@ -62,9 +62,10 @@ type winGUID struct {
 var (
 	iidIBufferFactory = winGUID{0x71AF914D, 0xC10F, 0x484B, [8]byte{0xBC, 0x50, 0x14, 0xBC, 0x62, 0x3B, 0x3A, 0x27}}
 	iidIBufferByteAcc = winGUID{0x905A0FEF, 0xBC53, 0x11DF, [8]byte{0x8C, 0x49, 0x00, 0x1E, 0x4F, 0xC6, 0x86, 0xDA}}
-	iidSoftBmpStatics = winGUID{0xDF0385DB, 0x672F, 0x4A9D, [8]byte{0x80, 0x6E, 0xC2, 0x44, 0x2F, 0x34, 0x3E, 0x86}}
-	iidOcrStatics     = winGUID{0x5BFFA85A, 0x3384, 0x3540, [8]byte{0x99, 0x40, 0x69, 0x91, 0x20, 0xD4, 0x28, 0xA8}}
-	iidIAsyncInfo     = winGUID{0x00000036, 0x0000, 0x0000, [8]byte{0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}}
+	iidSoftBmpStatics   = winGUID{0xDF0385DB, 0x672F, 0x4A9D, [8]byte{0x80, 0x6E, 0xC2, 0x44, 0x2F, 0x34, 0x3E, 0x86}}
+	iidOcrStatics       = winGUID{0x5BFFA85A, 0x3384, 0x3540, [8]byte{0x99, 0x40, 0x69, 0x91, 0x20, 0xD4, 0x28, 0xA8}}
+	iidILanguageFactory = winGUID{0x9B0252AC, 0x0C27, 0x44F8, [8]byte{0xB7, 0x92, 0x97, 0x93, 0xFB, 0x66, 0xC6, 0x3E}}
+	iidIAsyncInfo       = winGUID{0x00000036, 0x0000, 0x0000, [8]byte{0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}}
 	iidIClosable      = winGUID{0x30D5A829, 0x7FA4, 0x4026, [8]byte{0x83, 0xBB, 0xD7, 0x5B, 0xAE, 0x4E, 0xA9, 0x9E}}
 )
 
@@ -172,11 +173,14 @@ func runWinOCRWorker(jobs <-chan ocrJob) {
 				return err
 			}
 			defer comRelease(statics)
-			var eng uintptr
-			// IOcrEngineStatics::TryCreateFromUserProfileLanguages is vtable slot 10.
-			hr, _, _ := syscall.SyscallN(comVtbl(statics, 10), statics, uintptr(unsafe.Pointer(&eng)))
-			if int32(hr) < 0 || eng == 0 {
-				return errors.New("OcrEngine unavailable")
+			eng := createPreferredChineseOCREngine(statics)
+			if eng == 0 {
+				// Fallback when no Simplified Chinese OCR pack is installed on the machine.
+				// IOcrEngineStatics::TryCreateFromUserProfileLanguages is vtable slot 10.
+				hr, _, _ := syscall.SyscallN(comVtbl(statics, 10), statics, uintptr(unsafe.Pointer(&eng)))
+				if int32(hr) < 0 || eng == 0 {
+					return errors.New("OcrEngine unavailable")
+				}
 			}
 			engine = eng
 			engineLang = ocrEngineLanguageTag(engine)
@@ -201,6 +205,36 @@ func runWinOCRWorker(jobs <-chan ocrJob) {
 		lines, err := recognizeBGRAWithEngine(job.ctx, bufFactory, bmpStatics, engine, job.pixels, job.width, job.height)
 		job.reply <- ocrJobResult{lines: lines, lang: engineLang, err: err}
 	}
+}
+
+func createPreferredChineseOCREngine(ocrStatics uintptr) uintptr {
+	langFactory, err := roGetActivationFactory("Windows.Globalization.Language", &iidILanguageFactory)
+	if err != nil || langFactory == 0 {
+		return 0
+	}
+	defer comRelease(langFactory)
+
+	for _, tag := range []string{"zh-Hans-CN", "zh-Hans", "zh-CN"} {
+		tagHS, err := createHString(tag)
+		if err != nil || tagHS == 0 {
+			continue
+		}
+		var langObj uintptr
+		// ILanguageFactory::CreateLanguage is vtable slot 6.
+		hr, _, _ := syscall.SyscallN(comVtbl(langFactory, 6), langFactory, tagHS, uintptr(unsafe.Pointer(&langObj)))
+		deleteHString(tagHS)
+		if int32(hr) < 0 || langObj == 0 {
+			continue
+		}
+		var eng uintptr
+		// IOcrEngineStatics::TryCreateFromLanguage is vtable slot 9.
+		hr, _, _ = syscall.SyscallN(comVtbl(ocrStatics, 9), ocrStatics, langObj, uintptr(unsafe.Pointer(&eng)))
+		comRelease(langObj)
+		if int32(hr) >= 0 && eng != 0 {
+			return eng
+		}
+	}
+	return 0
 }
 
 func ocrEngineLanguageTag(engine uintptr) string {

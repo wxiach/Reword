@@ -113,8 +113,8 @@ func TestRecordRecentPolishSkipsSensitiveTargetsAndOmitsWindowTitle(t *testing.T
 
 func TestClassifyErrorAction(t *testing.T) {
 	settingsCases := []string{
-		"请先配置 API Key",
-		"HTTP 401：API Key 无效或已过期，请核对后重试。",
+		"请先配置 API 密钥",
+		"HTTP 401：API 密钥无效或已过期，请核对后重试。",
 		"HTTP 402：账户余额或额度不足，请检查服务商后台。",
 		"HTTP 403：账号无权访问该模型，请检查服务商权限。",
 		"HTTP 404：该模型暂不可用，请切换其他模型。",
@@ -147,12 +147,13 @@ func TestShortenHudError(t *testing.T) {
 		want string
 	}{
 		{"请先开启 macOS 辅助功能权限", "需开启辅助功能"},
-		{"请先在语音转文字中配置火山引擎 API Key", "请先配置火山密钥"},
-		{"请先在润色模型中配置 DeepSeek API Key", "请先配置 DeepSeek 密钥"},
+		{"请先在语音转文字中配置火山引擎密钥", "请先配置火山密钥"},
+		{"请先在润色模型中配置 DeepSeek 密钥", "请先配置 DeepSeek 密钥"},
 		{"无法打开麦克风（错误码 2），请检查音频设备", "无法打开麦克风"},
-		{"请先配置 API Key", "请先配置 API Key"},
+		{"请先配置 API 密钥", "请先配置密钥"},
 		{"请先获取并选择可用模型", "请先选择模型"},
-		{"HTTP 401：API Key 无效或已过期，请核对后重试。", "API Key 无效"},
+		{"HTTP 401：API 密钥无效或已过期，请核对后重试。", "密钥无效"},
+		{"HTTP 401：火山引擎 语音密钥无效或未授权，请检查配置。", "密钥无效"},
 		{"HTTP 402：账户余额或额度不足，请检查服务商后台。", "账户余额不足"},
 		{"HTTP 403：账号无权访问该模型，请检查服务商权限。", "无权访问该模型"},
 		{"HTTP 404：该模型暂不可用，请切换其他模型。", "当前模型不可用"},

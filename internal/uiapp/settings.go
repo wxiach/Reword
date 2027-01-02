@@ -1484,7 +1484,7 @@ func (s *SettingsController) apiKeyBlock(c *ui.Context, pal Palette) {
 		BoxKey:             "key-box",
 		InputKeyPrefix:     "key-inp-" + string(pid),
 		InputLabel:         "密钥",
-		DefaultPlaceholder: "sk-...",
+		DefaultPlaceholder: "填入 API 密钥",
 		ClearKey:           "clear-key",
 		ClearLabel:         "清除密钥",
 		EyeKey:             "toggle-eye",

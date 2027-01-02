@@ -1071,3 +1071,6 @@ func (b *darwinBridge) ReplaceInTarget(target *TargetWindow, text string, opts R
 
 // ApplyWindowAppIcon is a no-op on macOS, where the app bundle's .icns supplies the icon.
 func ApplyWindowAppIcon(uintptr) {}
+
+// ConsumeLegacyLoginEntry is a no-op on macOS, where SMAppService tracks CFBundleIdentifier.
+func ConsumeLegacyLoginEntry(string) (bool, bool) { return false, false }

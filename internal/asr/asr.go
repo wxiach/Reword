@@ -190,7 +190,7 @@ func humanizeASRError(provider ProviderID, status int, raw string) error {
 	label := GetProvider(provider).Label
 
 	if status == http.StatusUnauthorized || strings.Contains(lower, "unauthorized") || strings.Contains(lower, "invalid api key") || strings.Contains(lower, "auth") {
-		return fmt.Errorf("HTTP 401：%s 语音 API Key 无效或未授权，请检查配置。", label)
+		return fmt.Errorf("HTTP 401：%s 语音密钥无效或未授权，请检查配置。", label)
 	}
 	if status == http.StatusPaymentRequired || strings.Contains(lower, "quota") || strings.Contains(lower, "balance") || strings.Contains(lower, "insufficient") {
 		return fmt.Errorf("HTTP 402：%s 账户余额或语音额度不足。", label)

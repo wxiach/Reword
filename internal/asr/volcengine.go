@@ -41,7 +41,7 @@ type volcengineSession struct {
 func startVolcengineSession(ctx context.Context, cfg Config) (Session, error) {
 	key := strings.TrimSpace(cfg.APIKey)
 	if key == "" {
-		return nil, errors.New("请先在语音转文字中配置火山引擎 API Key")
+		return nil, errors.New("请先在语音转文字中配置火山引擎密钥")
 	}
 	resID := strings.TrimSpace(cfg.VolcResourceID)
 	if !IsValidVolcResource(resID) {
@@ -180,14 +180,14 @@ func (s *volcengineSession) setReadErr(err error) {
 func (s *volcengineSession) consumePayload(payload []byte, isFinal bool) error {
 	var parsed map[string]any
 	if err := json.Unmarshal(payload, &parsed); err != nil {
-		return errors.New("火山引擎返回 JSON 解析失败")
+		return errors.New("火山引擎返回数据解析失败")
 	}
 	if codeVal, ok := parsed["code"].(float64); ok {
 		code := int(codeVal)
 		if code != 0 && code != 1000 && code != 20000000 {
 			msg, _ := parsed["message"].(string)
 			if msg == "" {
-				msg = fmt.Sprintf("服务拒绝（code=%d）", code)
+				msg = fmt.Sprintf("服务拒绝（错误码 %d）", code)
 			}
 			return humanizeASRError(ProviderVolcengine, 0, msg)
 		}

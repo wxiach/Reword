@@ -38,14 +38,16 @@ go run scripts/version.go --check
 $env:REWORD_RUN_EVAL='1'; go test -v -count=1 -run TestPolishPromptEval ./internal/llm
 ```
 
-## 版本与发版
+## 分支、版本与发版
 
-- 模式：`lockstep`（全仓库共享单一 SemVer，当前未发版基线 `0.1.0`）。
-- 单一真源脚本：`scripts/version.go`，同步以下 4 个目标：
+- 分支模型：单主干 `main` + 用完即删的需求分支（每次从 `main` 切短分支开发，验证通过后本地 Squash Merge 合入 `main` 并即刻删除需求分支，不维护常驻 `dev` 分支）。
+- 版本模式：`lockstep`（全仓库共享单一 SemVer，当前已发版基线 `0.1.0`）。
+- 单一真源脚本：`scripts/version.go`，同步以下 5 个目标：
   - `main.go`（`appVersion`）
   - `internal/uiapp/settings.go`（`defaultAppVersion`）
   - `scripts/package-macos.sh`（`VERSION` 默认值）
   - `scripts/package-windows.ps1`（`$Version` 默认值）
+  - `tools/genicons/main.go`（`defaultAppVersion`，写入 Windows `.syso` 版本资源）
 - 发版流程：常规开发提交禁止修改版本号；发版前更新 `CHANGELOG.md`，运行 `go run scripts/version.go <X.Y.Z>`，提交 `chore(release): vX.Y.Z` 并推送 tag 触发 `.github/workflows/release.yml`（Draft Release 待 Windows + macOS 全量产物上传成功后自动发布）。
 
 ## 关键约定与覆盖项
